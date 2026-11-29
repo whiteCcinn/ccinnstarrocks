@@ -84,7 +84,7 @@ extension CandidateCollector {
         return TableWriter(context: context, taken: addsAliases ? takenNames : nil)
     }
 
-    /// Nothing after the name is its alias or condition already.
+    /// The grammar takes an alias right after the name, and there is none yet.
     private var acceptsAlias: Bool {
         if sourceAtCursor?.alias != nil { return false }
         guard let next = context.nextToken else { return true }
@@ -94,13 +94,16 @@ extension CandidateCollector {
         case .keyword, .identifier:
             // A word that may be a name is taken for an alias.
             let word = context.lexer.text(of: next).uppercased()
-            return CompletionKeywords.endsAlias.contains(word) && !["AS", "ON", "USING"].contains(word)
+            return CompletionKeywords.endsAlias.contains(word) && !Self.notAfterAlias.contains(word)
         case .punctuation:
             return !context.isPunctuation(next, 0x2E) && !context.isPunctuation(next, 0x28)
         case .number, .comment, .operator, .variable:
             return true
         }
     }
+
+    /// The alias or condition that is there already, and what stands between a table and its alias.
+    private static let notAfterAlias: Set<String> = ["AS", "ON", "USING", "FOR", "PARTITION", "TEMPORARY", "TABLET"]
 
     /// The source whose name is being completed.
     private var sourceAtCursor: SQLOutline.Source? {
