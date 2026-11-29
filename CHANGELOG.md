@@ -26,6 +26,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **The list shows more and gets in the way less:** matched letters are highlighted, a column shows its type, key and comment, a function its signature. Where a list opens on its own after `WHERE ` or a comma nothing is selected, so Return still breaks the line; what you typed in full comes first, whatever it is; Escape keeps the list closed for that name. ⌃Space pressed twice searches every loaded database.
 - Keywords and functions follow the letter case of the statement, functions go in with their parentheses, and `FROM ` or `lake.` leads straight to the next list. Accepting a completion is one undo step.
 - Letters match words: `oit` finds `order_items`, `custid` finds `customer_id`. What you use often comes first among equals.
+- **Typing in a long script costs what it changes:** 1.5 read the whole script again with every key. Tokens, statements, colours, line numbers and underlines now follow the edit, and equal those of the whole text.
 
 ### Fixed
 
