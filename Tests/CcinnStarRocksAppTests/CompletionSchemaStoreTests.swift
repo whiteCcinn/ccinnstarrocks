@@ -349,6 +349,102 @@ struct CompletionSchemaChangeTests {
     }
 }
 
+/// Columns that got old reload whatever database the tab is in.
+@Suite("Completion schema: old columns", .serialized)
+@MainActor
+struct CompletionOldColumnsTests {
+    private let server = CompletionSchemaServer(tables: ["shop": ["orders": [column("id")]], "crm": ["leads": [column("id")]]])
+
+    private func harness() async -> CompletionSchemaHarness {
+        let harness = CompletionSchemaHarness(server)
+        harness.setDatabases(["shop", "crm", "information_schema"])
+        harness.list(["orders"], in: "shop")
+        harness.publish("shop")
+        await harness.store.load(columns: [key("orders")], databases: []).value
+        await server.set("orders", [column("id"), column("paid_at", 2)], in: "shop")
+        return harness
+    }
+
+    private func reloads(_ harness: CompletionSchemaHarness, in database: String?) async -> Bool {
+        harness.store.requested(in: database.map { ServerDatabase(name: $0) })
+        await harness.settle()
+        let early = harness.columns("shop", "orders")
+        #expect(early == ["id"], "not before it is old")
+        harness.now += SchemaCachePolicy.maxAge + 100
+        harness.store.requested(in: database.map { ServerDatabase(name: $0) })
+        return await harness.eventually { harness.columns("shop", "orders") == ["id", "paid_at"] }
+    }
+
+    @Test func inATabWithoutADatabase() async {
+        let harness = await harness()
+        harness.focus(nil)
+        #expect(await reloads(harness, in: nil))
+    }
+
+    @Test func inATabInASystemDatabase() async {
+        let harness = await harness()
+        harness.focus("information_schema")
+        #expect(await reloads(harness, in: "information_schema"))
+    }
+
+    @Test func inATabInAnotherCatalog() async {
+        let harness = await harness()
+        harness.store.focus(on: ServerDatabase(catalog: "lake", name: "web"), text: "")
+        #expect(await reloads(harness, in: nil))
+    }
+
+    @Test func inATabWhoseOwnListCannotBeLoaded() async {
+        let harness = await harness()
+        harness.focus("crm") // no list: it fails
+        #expect(await harness.eventually { harness.listLoads.contains("crm") })
+        #expect(await reloads(harness, in: "crm"))
+    }
+
+    @Test func whileTheFocusedDatabasesLoadIsBackingOff() async {
+        let harness = await harness()
+        harness.list(["leads"], in: "crm")
+        harness.publish("crm")
+        await server.refuseColumns(broken)
+        harness.focus("crm")
+        await harness.settle()
+        await server.refuseColumns(nil)
+        harness.now += SchemaCachePolicy.maxAge + 100
+        // A minute has passed too: both go on.
+        harness.requested("crm")
+        #expect(await harness.eventually { harness.columns("shop", "orders") == ["id", "paid_at"] })
+        #expect(await harness.eventually { harness.columns("crm", "leads") != nil })
+    }
+
+    @Test func aFailingReloadIsNotRepeatedOnEveryKey() async {
+        let harness = await harness()
+        harness.focus(nil)
+        await server.refuseColumns(refusal)
+        let before = await server.columnQueries.count
+        harness.now += SchemaCachePolicy.maxAge + 100
+        for _ in 0..<10 { harness.store.requested(in: nil) }
+        await harness.settle()
+        harness.now += 31 // the next look at what is old
+        for _ in 0..<10 { harness.store.requested(in: nil) }
+        await harness.settle()
+        #expect(await server.columnQueries.count == before + 1, "once, and then not for a minute")
+        #expect(harness.columns("shop", "orders") == ["id"], "what is known stays")
+        await server.refuseColumns(nil)
+        harness.now += SchemaCachePolicy.failureBackoff + 31
+        harness.store.requested(in: nil)
+        #expect(await harness.eventually { harness.columns("shop", "orders") == ["id", "paid_at"] })
+    }
+
+    @Test func nothingReloadsAfterTheWindowClosed() async {
+        let harness = await harness()
+        harness.store.stop()
+        let before = await server.columnQueries.count
+        harness.now += SchemaCachePolicy.maxAge + 100
+        harness.store.requested(in: nil)
+        await harness.settle()
+        #expect(await server.columnQueries.count == before)
+    }
+}
+
 @Suite("Completion schema: background columns", .serialized)
 @MainActor
 struct CompletionPreloadTests {
