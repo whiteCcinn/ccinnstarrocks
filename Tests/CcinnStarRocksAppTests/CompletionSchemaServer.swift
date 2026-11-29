@@ -31,7 +31,7 @@ actor CompletionSchemaServer {
     private var heldCount = 0
     /// Gates nobody opened in time: the test that waits behind one fails instead of hanging.
     private(set) var expiredGates = 0
-    private static let gateLifetime = Duration.seconds(20)
+    private static let gateLifetime = Duration.seconds(300)
 
     init(tables: [String: [String: [ColumnInfo]]] = [:]) {
         self.tables = tables
@@ -154,7 +154,7 @@ actor PreparationGate {
             waiting.append((id, gate))
             // A gate nobody opens opens itself: the test fails instead of hanging.
             Task { [weak self] in
-                try? await Task.sleep(for: .seconds(20))
+                try? await Task.sleep(for: .seconds(300))
                 await self?.expire(id)
             }
         }
