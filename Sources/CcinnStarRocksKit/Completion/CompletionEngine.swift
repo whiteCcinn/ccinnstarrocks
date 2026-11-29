@@ -3,7 +3,8 @@ import StarRocksKit
 
 /// Context-aware SQL completion (design D6). Pure and synchronous; callers run it off the main actor.
 public enum CompletionEngine {
-    public static let defaultLimit = 200
+    /// Above the number of functions and keywords, so an unfiltered list still reaches the keywords after them.
+    public static let defaultLimit = 500
 
     enum Context: Equatable {
         case statementStart
@@ -396,7 +397,7 @@ public enum CompletionEngine {
         let simple = name.utf16.enumerated().allSatisfy { offset, unit in
             offset == 0 ? SQLLexer.isIdentifierStart(unit) && unit < 0x80 : SQLLexer.isIdentifierPart(unit) && unit < 0x80
         }
-        if simple, !SQLKeywords.reserved.contains(name.uppercased()) { return name }
+        if simple, !StarRocksCompletionVocabulary.reservedWords.contains(name.uppercased()) { return name }
         return SQLText.quoteIdentifier(name)
     }
 }
