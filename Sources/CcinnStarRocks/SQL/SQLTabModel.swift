@@ -114,9 +114,18 @@ final class SQLTabModel {
     let title: String
     /// Edits made in the editor arrive through `editorDidEdit` first; any other assignment (History →
     /// Open) replaces the text, which makes every server diagnostic stale.
+    ///
+    /// Observed by hand: the setter that the Observable macro writes compares the old and the new text before it tells
+    /// anyone, which takes long with every key in a long script.
     var text: String {
-        didSet {
-            formatRuns.textChanged(from: oldValue, to: text) // a running format would no longer apply
+        get {
+            access(keyPath: \.text)
+            return storedText
+        }
+        set {
+            let previous = storedText
+            withMutation(keyPath: \.text) { storedText = newValue }
+            formatRuns.textChanged(from: previous, to: newValue) // a running format would no longer apply
             if editorEditPending {
                 editorEditPending = false
                 if lineIndexIsStale { rebuildLineIndex() }
@@ -126,6 +135,7 @@ final class SQLTabModel {
             scheduleLint()
         }
     }
+    @ObservationIgnored private var storedText: String
     var selection = NSRange(location: 0, length: 0)
     private(set) var database: String?
     private(set) var catalog: String
@@ -256,7 +266,7 @@ final class SQLTabModel {
 
     init(title: String, text: String, database: String?, catalog: String, workspace: WorkspaceModel) {
         self.title = title
-        self.text = text
+        storedText = text
         lineIndex = SQLLineIndex(text)
         self.database = database
         self.catalog = catalog
