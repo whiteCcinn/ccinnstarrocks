@@ -397,7 +397,7 @@ public enum CompletionEngine {
         let simple = name.utf16.enumerated().allSatisfy { offset, unit in
             offset == 0 ? SQLLexer.isIdentifierStart(unit) && unit < 0x80 : SQLLexer.isIdentifierPart(unit) && unit < 0x80
         }
-        if simple, !StarRocksCompletionVocabulary.reservedWords.contains(name.uppercased()) { return name }
+        if simple, !CompletionKeywords.quotedNames.contains(name.uppercased()) { return name }
         return SQLText.quoteIdentifier(name)
     }
 }

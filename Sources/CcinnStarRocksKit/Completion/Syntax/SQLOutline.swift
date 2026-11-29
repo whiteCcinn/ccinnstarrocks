@@ -6,23 +6,23 @@ import Foundation
 struct SQLOutline: Sendable, Equatable {
     /// Why a block is nested, which decides the names it sees.
     enum Nesting: Sendable, Equatable {
-        /// The statement itself.
+        /// The statement itself. There are several when a `;` is missing, and when one runs another (`SUBMIT TASK AS …`).
         case statement
         /// A subquery in an expression, or the query of `EXISTS`/`IN`: sees the enclosing block's sources.
         case subquery
-        /// `FROM ( … ) d`: does not see the enclosing block's sources.
+        /// `FROM ( … ) d`, and the query of INSERT … SELECT or CREATE … AS: does not see the enclosing block's sources.
         case derivedTable
         /// `LATERAL ( … ) d`: sees the sources before it.
         case lateral
         /// The body of a `WITH` table: does not see the enclosing block's sources.
         case commonTable
-        /// A later branch of `UNION`/`EXCEPT`/`INTERSECT`; `first` is the index of the first branch, whose nesting,
+        /// A later branch of `UNION`/`EXCEPT`/`MINUS`/`INTERSECT`; `first` is the index of the first branch, whose nesting,
         /// parent and common tables also apply here, and whose outputs name the result.
         case setOperationBranch(first: Int)
     }
 
     enum Verb: Sendable, Equatable {
-        case select, insert, replace, update, delete, ddl, other
+        case select, insert, update, delete, ddl, other
     }
 
     /// `WITH name [(columns)] AS (body)`, or `name` still without a body.
@@ -38,11 +38,11 @@ struct SQLOutline: Sendable, Equatable {
     /// One table, derived table or table function of a FROM list, an UPDATE, an INTO, ….
     struct Source: Sendable, Equatable {
         enum Kind: Sendable, Equatable {
-            /// `[database.]table`, unquoted values.
+            /// `[[catalog.]database.]table`, unquoted values.
             case table(path: [String])
             /// `( SELECT … )`; `nil` while the parentheses hold no query yet.
             case derived(block: Int?)
-            /// `JSON_TABLE(…)` and the like, with the columns it declares.
+            /// `unnest(…)`, `TABLE(generate_series(…))` and the like, with the columns it returns.
             case function(name: String, columns: [String])
         }
 
@@ -68,7 +68,7 @@ struct SQLOutline: Sendable, Equatable {
         enum Value: Sendable, Equatable {
             /// `*` or `t.*`.
             case star(qualifier: [String])
-            /// `[[db.]t.]column`.
+            /// `[[[catalog.]db.]t.]column`.
             case column(path: [String])
             case expression(hasAggregate: Bool)
         }
@@ -95,8 +95,9 @@ struct SQLOutline: Sendable, Equatable {
         var outputs: [Output] = []
         /// `INSERT INTO t (a, b)`: the columns listed.
         var insertColumns: [String]?
-        /// `WINDOW w AS (…)` names.
-        var windows: [String] = []
+        /// `CREATE TABLE t (a INT, …)`, `CREATE MATERIALIZED VIEW … AS SELECT a, …`: the columns defined, for the names its
+        /// own keys, partitions and distribution may use.
+        var definedColumns: [String] = []
     }
 
     /// Document order, every block after the blocks that enclose it. Never empty.
@@ -104,6 +105,17 @@ struct SQLOutline: Sendable, Equatable {
 
     /// The outline of one statement's significant tokens (no comments, no `;`). Linear; never traps.
     static func parse(tokens: [SQLToken], lexer: SQLLexer) -> SQLOutline {
-        SQLOutline(blocks: [Block(verb: .other, range: 0..<lexer.units.count, parent: nil, nesting: .statement)])
+        var reader = SyntaxReader(SyntaxTokens(tokens, lexer: lexer))
+        reader.readStatements()
+        return SQLOutline(blocks: reader.blocks)
+    }
+
+    /// The innermost block around `offset`: a block starts after its first token's start, the statement's holds everything.
+    func innermostBlock(at offset: Int) -> Int {
+        let inner = blocks.indices.last { (index: Int) -> Bool in
+            let range = blocks[index].range
+            return index > 0 && range.lowerBound < offset && offset <= range.upperBound
+        }
+        return inner ?? 0
     }
 }
