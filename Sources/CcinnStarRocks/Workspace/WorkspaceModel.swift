@@ -95,14 +95,15 @@ final class WorkspaceModel {
     private var sqlTabCounter = 0
     private var toastTask: Task<Void, Never>?
 
-    init(profile: ConnectionProfile, client: StarRocksClient) {
+    /// `historyDirectory` and `knowledge`: the app's own, unless a test passes others.
+    init(profile: ConnectionProfile, client: StarRocksClient, historyDirectory: URL? = nil, knowledge: KnowledgeStore = KnowledgeStore()) {
         self.profile = profile
         self.client = client
         let defaultCatalog = profile.defaultCatalog?.trimmingCharacters(in: .whitespaces) ?? ""
         selectedCatalog = defaultCatalog.isEmpty ? SQLText.defaultCatalog : defaultCatalog
-        let history = QueryHistoryStore(directory: AppServices.shared.historyDirectory, profileID: profile.id)
+        let history = QueryHistoryStore(directory: historyDirectory ?? AppServices.shared.historyDirectory, profileID: profile.id)
         self.history = history
-        completionSchema = CompletionSchemaStore(loader: CompletionSchemaLoader(client: client, profile: profile))
+        completionSchema = CompletionSchemaStore(loader: CompletionSchemaLoader(client: client, profile: profile, knowledge: knowledge))
         completionUsage = CompletionUsageTracker(history: { await history.all() })
         completionSchema.loadDatabaseList = { [weak self] catalog in await self?.loadDatabaseList(catalog) }
         completionSchema.loadObjectList = { [weak self] database, reload in await self?.loadObjectList(database, reload: reload) }
