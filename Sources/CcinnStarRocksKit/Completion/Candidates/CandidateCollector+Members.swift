@@ -78,9 +78,10 @@ extension CandidateCollector {
     private mutating func addUsingColumns(except listed: Set<String>) {
         let sources = scope.sources(of: context.position.block, before: context.cursor)
         guard let joined = sources.last else { return }
-        let earlier = sources.dropLast()
+        var seen = Set<ObjectIdentifier>()
+        let earlier = sources.dropLast().map(\.columns).filter { seen.insert(ObjectIdentifier($0)).inserted }
         for column in joined.columns.list where !listed.contains(column.key) {
-            guard earlier.contains(where: { $0.columns.column(withKey: column.key) != nil }) else { continue }
+            guard earlier.contains(where: { $0.column(withKey: column.key) != nil }) else { continue }
             addPlain(column, of: joined.qualifier)
         }
     }

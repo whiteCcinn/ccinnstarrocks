@@ -4,7 +4,7 @@ import StarRocksKit
 /// What an expression's operand can be: columns, aliases, functions, join conditions.
 extension CandidateCollector {
     /// As many columns as one list considers.
-    private static let maxColumns = 20_000
+    static let maxColumns = 20_000
 
     mutating func addOperand(_ operand: CompletionPosition.Operand, isJoinCondition: Bool) {
         if operand.ordersSetOperation {
