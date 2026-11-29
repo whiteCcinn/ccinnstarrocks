@@ -746,7 +746,7 @@ struct CompletionCandidatesTests {
     // MARK: Names at the cursor
 
     @Test func backQuotedNamesTakeNamesOnly() {
-        let items = Self.complete("SELECT `|` FROM orders").items
+        let items = Self.complete("SELECT `| FROM orders").items
         #expect(!items.isEmpty)
         #expect(items.allSatisfy { $0.kind != .keyword && $0.kind != .function && $0.kind != .snippet })
         #expect(Self.columns("SELECT `cit|` FROM orders o JOIN customers c ON 1") == ["`o`.`city`", "`c`.`city`"])

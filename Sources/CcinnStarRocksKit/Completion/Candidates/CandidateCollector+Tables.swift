@@ -270,6 +270,8 @@ extension CandidateCollector {
     }
 
     private mutating func add(names: [String], _ kind: CompletionItem.Kind, qualifying: Bool, relevance: Int) {
+        // Its dot may be there already.
+        let qualifying = qualifying && !context.isFollowedByDot
         let items = names.map { (name: String) -> CompletionItem in
             let text = context.written(name)
             return CompletionItem(kind: kind, label: name, insertText: qualifying ? text + "." : text,

@@ -157,10 +157,12 @@ public struct CompletionResult: Sendable {
             let belongs = isQuoted ? !Self.endsQuotedName(unit) : SQLLexer.isIdentifierPart(unit)
             guard belongs else { return nil }
         }
-        let end = isQuoted ? Self.endOfQuotedName(in: text, from: cursor) : Self.endOfPlainName(in: text, from: cursor)
+        let names = CompletionNames(text)
+        let end = isQuoted ? names.endOfQuotedName(openedAt: start, cursor: cursor) : names.endOfPlainName(openedAt: start, cursor: cursor)
         let prefix = text.substring(with: NSRange(location: nameStart, length: cursor - nameStart))
         let items = !isQuoted && !allowsNumericName && Self.isNumber(prefix)
-            ? [] : CompletionRanking.rank(pool, prefix: prefix, limit: limit, quoted: isQuoted)
+            ? [] : CompletionRanking.rank(pool, prefix: prefix, limit: limit, quoted: isQuoted,
+                                          separated: start == end && names.continuesName(at: end))
         return CompletionResult(replacementRange: start..<end, prefix: prefix, items: items,
                                 missingColumns: missingColumns, missingDatabases: missingDatabases,
                                 missingCatalogs: missingCatalogs, autoOpen: autoOpen, isQuoted: isQuoted,
@@ -188,18 +190,4 @@ public struct CompletionResult: Sendable {
     private static let backQuote: unichar = 0x60
 
     private static func endsQuotedName(_ unit: unichar) -> Bool { unit == backQuote || unit == 0x0A || unit == 0x0D }
-
-    /// After the closing back-quote on the same line; at the end of the name's letters when there is none.
-    private static func endOfQuotedName(in text: NSString, from cursor: Int) -> Int {
-        var index = cursor
-        while index < text.length, !endsQuotedName(text.character(at: index)) { index += 1 }
-        if index < text.length, text.character(at: index) == backQuote { return index + 1 }
-        return endOfPlainName(in: text, from: cursor)
-    }
-
-    private static func endOfPlainName(in text: NSString, from cursor: Int) -> Int {
-        var index = cursor
-        while index < text.length, SQLLexer.isIdentifierPart(text.character(at: index)) { index += 1 }
-        return index
-    }
 }
