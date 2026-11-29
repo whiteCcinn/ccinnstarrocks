@@ -17,6 +17,27 @@ public struct DatabasePath: Hashable, Sendable, CustomStringConvertible {
     public var description: String { isInternal ? database : "\(catalog).\(database)" }
 }
 
+/// A database as the server spells it: StarRocks compares catalog, database and table names exactly, so statements are
+/// sent with this spelling, never with a lower-cased key.
+public struct ServerDatabase: Hashable, Sendable, Comparable, CustomStringConvertible {
+    public let catalog: String
+    public let name: String
+
+    public init(catalog: String = SQLText.defaultCatalog, name: String) {
+        self.catalog = catalog
+        self.name = name
+    }
+
+    public var path: DatabasePath { DatabasePath(catalog: catalog, database: name) }
+    public var isInternal: Bool { catalog == SQLText.defaultCatalog }
+    public var description: String { isInternal ? name : catalog + "." + name }
+
+    /// StarRocks' own databases, which completion never loads by itself.
+    public var isSystem: Bool { ["_statistics_", "information_schema", "sys"].contains(name.lowercased()) }
+
+    public static func < (lhs: ServerDatabase, rhs: ServerDatabase) -> Bool { (lhs.catalog, lhs.name) < (rhs.catalog, rhs.name) }
+}
+
 /// Case-insensitive `catalog.database.table` key.
 public struct TableKey: Hashable, Sendable, CustomStringConvertible {
     public let catalog: String

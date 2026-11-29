@@ -102,7 +102,7 @@ extension StarRocksClient {
     }
 
     /// Columns keyed by table name, for the given tables or a whole database of the internal catalog. Every table asked
-    /// for is queried, in batches of `columnQueryBatch`; a table missing from the result does not exist (or is not visible).
+    /// for is queried; a table missing from the result does not exist (or is not visible).
     public func columnsByTable(database: String, tables: [String]? = nil) async throws -> [String: [ColumnInfo]] {
         var columns: [String: [ColumnInfo]] = [:]
         for sql in Self.columnQueries(database: database, tables: tables) {
@@ -115,8 +115,11 @@ extension StarRocksClient {
         return columns
     }
 
-    /// Tables per `IN` list in `columnsByTable`.
-    static let columnQueryBatch = 200
+    /// Up to this many tables are asked for one by one: a single name is pushed down to the tables, while a longer list
+    /// costs a scan of the whole database, however short it is.
+    static let singleColumnQueries = 8
+    /// Tables per `IN` list beyond that.
+    static let columnQueryBatch = 2_000
 
     /// The `information_schema.columns` queries for `tables` (`nil`: the whole database; empty: none).
     static func columnQueries(database: String, tables: [String]?) -> [String] {
@@ -125,6 +128,9 @@ extension StarRocksClient {
             COLUMN_KEY, EXTRA, COLUMN_COMMENT FROM information_schema.columns WHERE TABLE_SCHEMA = \(SQLText.literal(database))
             """
         guard let tables else { return [base] }
+        if tables.count <= singleColumnQueries {
+            return tables.map { (table: String) -> String in base + " AND TABLE_NAME = \(SQLText.literal(table))" }
+        }
         return stride(from: 0, to: tables.count, by: columnQueryBatch).map { (start: Int) -> String in
             let batch = tables[start..<min(start + columnQueryBatch, tables.count)]
             return base + " AND TABLE_NAME IN (\(batch.map(SQLText.literal).joined(separator: ", ")))"

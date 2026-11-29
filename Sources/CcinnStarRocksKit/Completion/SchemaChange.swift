@@ -21,26 +21,9 @@ public struct SchemaChange: Sendable, Equatable {
         }
         changesDatabaseList = Self.changesDatabaseList(words, isRenamed: Self.contains("RENAME", tokens, lexer))
         changesCatalogList = words.contains("CATALOG") && (words.first == "CREATE" || words.first == "DROP")
-        var databases = Set<DatabasePath>()
-        var tables = Set<TableKey>()
-        let current = currentDatabase.flatMap { $0.isEmpty ? nil : DatabasePath(catalog: currentCatalog, database: $0) }
-        if let current { databases.insert(current) }
-        for parts in Self.names(tokens, lexer) {
-            let table = parts[parts.count - 1]
-            if parts.count >= 3 {
-                let key = TableKey(catalog: parts[parts.count - 3], database: parts[parts.count - 2], table: table)
-                databases.insert(key.databasePath)
-                tables.insert(key)
-            } else if parts.count == 2 {
-                let key = TableKey(catalog: currentCatalog, database: parts[0], table: table)
-                databases.insert(key.databasePath)
-                tables.insert(key)
-            } else if let current {
-                tables.insert(TableKey(catalog: current.catalog, database: current.database, table: table))
-            }
-        }
-        self.databases = databases
-        self.tables = tables
+        let mentioned = SQLMentionedNames(tokens: tokens, lexer: lexer, currentCatalog: currentCatalog, currentDatabase: currentDatabase)
+        databases = mentioned.databases
+        tables = mentioned.tables
     }
 
     private static func changesDatabaseList(_ words: [String], isRenamed: Bool) -> Bool {
@@ -50,34 +33,6 @@ public struct SchemaChange: Sendable, Equatable {
 
     private static func contains(_ word: String, _ tokens: [SQLToken], _ lexer: SQLLexer) -> Bool {
         tokens.contains { (token: SQLToken) -> Bool in token.kind == .keyword && lexer.text(of: token).uppercased() == word }
-    }
-
-    /// Every name of the statement with its qualifiers, unquoted, as written.
-    private static func names(_ tokens: [SQLToken], _ lexer: SQLLexer) -> [[String]] {
-        func isName(_ token: SQLToken) -> Bool {
-            switch token.kind {
-            case .identifier, .quotedIdentifier: true
-            case .keyword: !SQLKeywords.reserved.contains(lexer.text(of: token).uppercased())
-            default: false
-            }
-        }
-        func isDot(_ token: SQLToken) -> Bool { token.kind == .punctuation && lexer.units[token.range.lowerBound] == 0x2E }
-        var names: [[String]] = []
-        var index = 0
-        while index < tokens.count {
-            guard isName(tokens[index]) else {
-                index += 1
-                continue
-            }
-            var parts = [lexer.identifierValue(of: tokens[index])]
-            index += 1
-            while index + 1 < tokens.count, isDot(tokens[index]), isName(tokens[index + 1]) {
-                parts.append(lexer.identifierValue(of: tokens[index + 1]))
-                index += 2
-            }
-            names.append(parts)
-        }
-        return names
     }
 }
 
