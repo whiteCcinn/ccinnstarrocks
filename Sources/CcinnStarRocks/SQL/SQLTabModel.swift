@@ -441,8 +441,7 @@ final class SQLTabModel {
             outcome.results = results
             if let rowSet = outcome.rowSet { historyEntry.rowCount = rowSet.rows.count }
             historyEntry.affectedRows = results.reduce(0) { $0 &+ $1.affectedRows }
-            database = await session.database
-            catalog = await session.catalog ?? SQLText.defaultCatalog
+            setContext(database: await session.database, catalog: await session.catalog)
             if kind == .definition || kind == .use { refreshSidebar(after: sql) }
         } catch {
             outcome.errorMessage = describe(error)
@@ -462,6 +461,7 @@ final class SQLTabModel {
         }
         outcome.isRunning = false
         await workspace.history.append(historyEntry)
+        workspace.completionUsage.historyDidChange()
         return outcome.errorMessage == nil
     }
 
@@ -493,6 +493,15 @@ final class SQLTabModel {
         workspace.schemaDidChange(after: sql, catalog: catalog, currentDatabase: database)
     }
 
+    /// Follows the session's catalog and database.
+    private func setContext(database newDatabase: String?, catalog newCatalog: String?) {
+        let newCatalog = newCatalog ?? SQLText.defaultCatalog
+        guard newDatabase != database || newCatalog != catalog else { return }
+        database = newDatabase
+        catalog = newCatalog
+        workspace.completionContextDidChange()
+    }
+
     /// Changes the session database (`USE`).
     func use(database name: String) {
         guard !isRunning else { return }
@@ -502,8 +511,7 @@ final class SQLTabModel {
             do {
                 // Databases in the menu belong to the sidebar's catalog.
                 _ = try await session.run("USE \(SQLText.qualified(workspace.selectedCatalog, name))")
-                database = await session.database
-                catalog = await session.catalog ?? SQLText.defaultCatalog
+                setContext(database: await session.database, catalog: await session.catalog)
             } catch {
                 workspace.showToast(describe(error), isError: true)
             }
@@ -512,32 +520,23 @@ final class SQLTabModel {
 
     // MARK: Completion
 
-    /// Delivers what the cached schema allows at once, then again once missing object lists and columns have loaded.
-    /// Schema older than `SchemaCachePolicy.maxAge` reloads in the background for the next request.
+    /// Answers the editor's completion requests (see `SQLCompletionSource`). Nothing is delivered for one made by typing
+    /// when the user turned that off.
     func completions(for request: CompletionRequest, deliver: @escaping @MainActor (CompletionResult) -> Void) -> Task<Void, Never>? {
-        Task {
-            let (database, catalog) = (self.database, self.catalog)
-            let options = CompletionOptions(dollarQuotedBlocks: readsDollarQuotedBlocks)
-            let version = workspace.completionSchemaVersion
-            let first = await Self.complete(request, options: options,
-                                            schema: workspace.completionSnapshot(currentDatabase: database, catalog: catalog))
-            guard !Task.isCancelled else { return }
-            deliver(first)
-            let current = database.map { DatabasePath(catalog: catalog, database: $0) }
-            workspace.refreshStaleSchema(databases: [current].compactMap { $0 } + first.missingDatabases)
-            guard first.needsMoreSchema else { return }
-            await workspace.ensureSchema(columns: first.missingColumns, databases: first.missingDatabases)
-            guard !Task.isCancelled, workspace.completionSchemaVersion != version else { return }
-            deliver(await Self.complete(request, options: options,
-                                        schema: workspace.completionSnapshot(currentDatabase: database, catalog: catalog)))
-        }
+        let preferences = CompletionPreferences.current
+        guard request.invocation > 0 || preferences.suggestsWhileTyping else { return nil }
+        let options = preferences.options(dollarQuotedBlocks: readsDollarQuotedBlocks, usage: workspace.completionUsage.usage)
+        return completionSource.complete(request, options: options, deliver: deliver)
     }
 
-    /// Runs the (pure) completion engine off the main actor.
-    private nonisolated static func complete(_ request: CompletionRequest, options: CompletionOptions, schema: SchemaSnapshot) async -> CompletionResult {
-        await Task.detached(priority: .userInitiated) {
-            CompletionEngine.complete(request, schema: schema, options: options)
-        }.value
+    /// The editor inserted `item` from a completion list.
+    func completionAccepted(_ item: CompletionItem) {
+        workspace.completionUsage.accepted(item)
+        completionSource.accepted(item)
+    }
+
+    private var completionSource: SQLCompletionSource {
+        SQLCompletionSource(schema: workspace.completionSchema, catalog: catalog, database: database)
     }
 
     // MARK: Export

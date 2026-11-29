@@ -322,6 +322,7 @@ struct SettingsView: View {
                 Text("2 spaces").tag(2)
                 Text("4 spaces").tag(4)
             }
+            CompletionSettingsSection()
             LabeledContent("Saved connections") {
                 Button("Show in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([ProfileRepository.defaultDirectory])

@@ -23,6 +23,8 @@ struct WorkspaceTab: Identifiable, Equatable {
 
     static func == (lhs: WorkspaceTab, rhs: WorkspaceTab) -> Bool { lhs.id == rhs.id }
 
+    var isSQL: Bool { if case .sql = kind { true } else { false } }
+
     @MainActor var title: String {
         switch kind {
         case let .object(model): model.object.name
@@ -65,36 +67,31 @@ final class WorkspaceModel {
     let client: StarRocksClient
     let history: QueryHistoryStore
 
-    var catalogs: [CatalogInfo] = [CatalogInfo(name: SQLText.defaultCatalog, type: "Internal")] { didSet { completionSchemaDidChange() } }
-    private(set) var selectedCatalog = SQLText.defaultCatalog { didSet { completionSchemaDidChange() } }
-    var databases: [String] = [] { didSet { completionSchemaDidChange() } }
+    /// What completion knows of this connection's schema, and how often names are used.
+    let completionSchema: CompletionSchemaStore
+    let completionUsage: CompletionUsageTracker
+
+    var catalogs: [CatalogInfo] = [CatalogInfo(name: SQLText.defaultCatalog, type: "Internal")] {
+        didSet { completionSchema.setCatalogs(catalogs.map(\.name)) }
+    }
+    private(set) var selectedCatalog = SQLText.defaultCatalog
+    var databases: [String] = []
     var isLoadingDatabases = false
     var databasesError: String?
-    var databaseStates: [String: DatabaseState] = [:] { didSet { completionSchemaDidChange() } }
+    var databaseStates: [String: DatabaseState] = [:]
     var expandedDatabases: Set<String> = []
     var sidebarFilter = ""
     var sidebarSelection: String?
 
     var tabs: [WorkspaceTab] = []
-    var selectedTabID: UUID?
+    var selectedTabID: UUID? { didSet { if selectedTabID != oldValue { completionContextDidChange() } } }
     var toast: Toast?
 
-    /// Columns per table for completion and previews.
-    private var columnCache: [TableKey: [ColumnInfo]] = [:] { didSet { completionSchemaDidChange() } }
-    private var columnMisses: [TableKey: Date] = [:]
-    /// When each cached column list and each of the sidebar's object lists loaded, and when an object list last failed to.
-    @ObservationIgnored private var columnsLoadedAt: [TableKey: Date] = [:]
-    @ObservationIgnored private var objectsLoadedAt: [String: Date] = [:]
-    @ObservationIgnored private var objectLoadFailures: [String: Date] = [:]
-    @ObservationIgnored private var lastStaleSchemaCheck = Date.distantPast
-    /// The completion schema of the sidebar's catalog built from the above, until any of it changes.
-    @ObservationIgnored private var completionSchema: SchemaSnapshot?
-    /// Changes whenever the completion schema does.
-    @ObservationIgnored private(set) var completionSchemaVersion: UInt64 = 0
-    private var columnLoads: [String: Task<Void, Never>] = [:]
     private var objectLoads: [String: Task<Void, Never>] = [:]
     private var objectLoadGenerations: [String: UInt64] = [:]
     private var objectLoadGeneration: UInt64 = 0
+    /// Object lists that only completion asked for: databases of catalogs the sidebar does not show.
+    @ObservationIgnored private var otherObjectLoads: [ServerDatabase: Task<Void, Never>] = [:]
     private var sqlTabCounter = 0
     private var toastTask: Task<Void, Never>?
 
@@ -103,7 +100,12 @@ final class WorkspaceModel {
         self.client = client
         let defaultCatalog = profile.defaultCatalog?.trimmingCharacters(in: .whitespaces) ?? ""
         selectedCatalog = defaultCatalog.isEmpty ? SQLText.defaultCatalog : defaultCatalog
-        history = QueryHistoryStore(directory: AppServices.shared.historyDirectory, profileID: profile.id)
+        let history = QueryHistoryStore(directory: AppServices.shared.historyDirectory, profileID: profile.id)
+        self.history = history
+        completionSchema = CompletionSchemaStore(loader: CompletionSchemaLoader(client: client, profile: profile))
+        completionUsage = CompletionUsageTracker(history: { await history.all() })
+        completionSchema.loadDatabaseList = { [weak self] catalog in await self?.loadDatabaseList(catalog) }
+        completionSchema.loadObjectList = { [weak self] database, reload in await self?.loadObjectList(database, reload: reload) }
     }
 
     var serverInfo: ServerInfo { client.serverInfo }
@@ -122,6 +124,8 @@ final class WorkspaceModel {
     func shutdown() {
         for tab in tabs { closeResources(of: tab) }
         tabs.removeAll()
+        completionSchema.stop()
+        completionUsage.stop()
         let client = client
         Task.detached { await client.close() }
     }
@@ -138,8 +142,6 @@ final class WorkspaceModel {
         for load in objectLoads.values { load.cancel() } // they answer for the catalog that was selected
         objectLoads.removeAll()
         objectLoadGenerations.removeAll()
-        objectsLoadedAt.removeAll()
-        objectLoadFailures.removeAll()
         databaseStates.removeAll()
         expandedDatabases.removeAll()
         databases = []
@@ -155,6 +157,7 @@ final class WorkspaceModel {
             guard catalog == selectedCatalog else { return } // the user switched catalogs meanwhile
             databases = names
             databasesError = nil
+            completionSchema.setDatabases(names, in: catalog)
             if expandedDatabases.isEmpty {
                 let preferred = profile.defaultDatabase.flatMap { name in names.first { $0 == name } }
                     ?? names.first { !["_statistics_", "information_schema", "sys"].contains($0) }
@@ -170,10 +173,7 @@ final class WorkspaceModel {
     }
 
     func refreshAll() {
-        columnCache.removeAll()
-        columnMisses.removeAll()
-        columnsLoadedAt.removeAll()
-        objectLoadFailures.removeAll()
+        completionSchema.reset()
         Task {
             await loadCatalogs()
             await reloadDatabases()
@@ -202,13 +202,13 @@ final class WorkspaceModel {
             defer { if objectLoadGenerations[database] == generation { objectLoads[database] = nil } }
             do {
                 let objects = try await client.objects(catalog: catalog, database: database)
+                let list = await Self.objectList(objects, of: ServerDatabase(catalog: catalog, name: database))
                 guard catalog == selectedCatalog, objectLoadGenerations[database] == generation else { return }
                 databaseStates[database] = .loaded(objects)
-                objectsLoadedAt[database] = Date()
-                objectLoadFailures[database] = nil
+                completionSchema.objectsDidLoad(list)
             } catch {
                 guard catalog == selectedCatalog, objectLoadGenerations[database] == generation, !Task.isCancelled else { return }
-                objectLoadFailures[database] = Date()
+                completionSchema.objectsDidFail(ServerDatabase(catalog: catalog, name: database))
                 // A reload that fails keeps the list already shown.
                 if case .loaded? = databaseStates[database] { return }
                 databaseStates[database] = .failed(describe(error))
@@ -237,145 +237,95 @@ final class WorkspaceModel {
         objects(in: database)?.first { $0.name == name }
     }
 
-    // MARK: Completion schema
+    // MARK: Completion
 
-    /// Schema for completion in a session's `catalog`, from the sidebar's metadata and the column cache; built once per
-    /// schema change. Databases and objects are the sidebar catalog's; columns are every catalog's.
-    func completionSnapshot(currentDatabase: String?, catalog: String) -> SchemaSnapshot {
-        let base: SchemaSnapshot
-        if let cached = completionSchema {
-            base = cached
-        } else {
-            var indexes: [DatabasePath: SchemaIndex] = [:]
-            for (database, state) in databaseStates {
-                guard case let .loaded(objects) = state else { continue }
-                let index = SchemaIndex(catalog: selectedCatalog, database: database, objects: objects.map(Self.entry))
-                indexes[index.path] = index
+    /// Prepared off the main actor: a database can have tens of thousands of objects.
+    private static func objectList(_ objects: [DatabaseObject], of database: ServerDatabase) async -> CompletionObjectList {
+        await Task.detached(priority: .userInitiated) { CompletionObjectList(database: database, objects: objects) }.value
+    }
+
+    /// Loads a catalog's databases for completion.
+    private func loadDatabaseList(_ catalog: String) async {
+        do {
+            completionSchema.setDatabases(try await client.databases(catalog: catalog), in: catalog)
+        } catch {
+            completionSchema.databasesDidFail(in: catalog)
+        }
+    }
+
+    /// Loads a database's object list for completion, unless it has it (`reload`: even then). A running load counts. The
+    /// sidebar shows what loads for its own catalog.
+    private func loadObjectList(_ database: ServerDatabase, reload: Bool) async {
+        guard database.catalog == selectedCatalog else { return await loadOtherObjectList(database, reload: reload) }
+        if objectLoads[database.name] == nil, reload || !completionSchema.hasList(of: database) {
+            loadObjects(database: database.name, force: true)
+        }
+        while database.catalog == selectedCatalog, let task = objectLoads[database.name] {
+            await task.value
+            if objectLoads[database.name] == task { break }
+        }
+    }
+
+    private func loadOtherObjectList(_ database: ServerDatabase, reload: Bool) async {
+        if let running = otherObjectLoads[database] { return await running.value }
+        guard reload || !completionSchema.hasList(of: database) else { return }
+        let task = Task {
+            do {
+                let objects = try await client.objects(catalog: database.catalog, database: database.name)
+                completionSchema.objectsDidLoad(await Self.objectList(objects, of: database))
+            } catch {
+                completionSchema.objectsDidFail(database)
             }
-            base = SchemaSnapshot(currentCatalog: selectedCatalog, currentDatabase: nil, catalogs: catalogs.map(\.name),
-                                  databasesByCatalog: databases.isEmpty ? [:] : [selectedCatalog: databases],
-                                  indexes: indexes, columnsByTable: columnCache, relationshipsByTable: [:])
-            completionSchema = base
+            otherObjectLoads[database] = nil
         }
-        var snapshot = base
-        snapshot.currentCatalog = catalog
-        snapshot.currentDatabase = currentDatabase
-        return snapshot
+        otherObjectLoads[database] = task
+        await task.value
     }
 
-    private static func entry(_ object: DatabaseObject) -> SchemaSnapshot.ObjectEntry {
-        SchemaSnapshot.ObjectEntry(name: object.name, kind: object.kind, comment: object.comment)
-    }
-
-    private func completionSchemaDidChange() {
-        completionSchema = nil
-        completionSchemaVersion &+= 1
-    }
-
-    /// The sidebar's name of a database of its catalog, as the server lists it.
-    private func knownDatabase(_ path: DatabasePath) -> String? {
-        guard DatabasePath(catalog: selectedCatalog, database: path.database) == path else { return nil }
-        return databases.first { $0.caseInsensitiveCompare(path.database) == .orderedSame }
-    }
-
-    /// Loads what completion reported as missing: object lists, and columns of the referenced tables.
-    /// Tables that do not exist, and databases whose list failed to load, are left alone for a minute so typing does
-    /// not re-query them.
-    func ensureSchema(columns keys: [TableKey], databases missingDatabases: [DatabasePath]) async {
-        let now = Date()
-        for database in Set(missingDatabases.compactMap(knownDatabase))
-        where SchemaCachePolicy.mayRetry(failedAt: objectLoadFailures[database], now: now) {
-            _ = await awaitObjects(database: database)
+    /// The SQL tab in front, or its database, changed: that database's schema loads in the background.
+    func completionContextDidChange() {
+        if let model = selectedSQL {
+            completionUsage.prepare()
+            completionSchema.focus(on: model.database.map { ServerDatabase(catalog: model.catalog, name: $0) }, text: model.text)
+        } else if !tabs.contains(where: \.isSQL) {
+            completionSchema.focus(on: nil, text: "")
         }
-        let wanted = Set(keys).filter { (key: TableKey) -> Bool in
-            columnCache[key] == nil && SchemaCachePolicy.mayRetry(failedAt: columnMisses[key], now: now)
-        }
-        await loadColumns(wanted, recordingMisses: true)
     }
 
-    /// Reloads, in the background, the object lists of `databases` and the cached columns that are older than
-    /// `SchemaCachePolicy.maxAge`, so tables created elsewhere appear. Checks at most every 30 seconds. External
-    /// catalogs are left alone: their metadata comes from a remote metastore.
-    func refreshStaleSchema(databases inUse: [DatabasePath]) {
-        let now = Date()
-        guard now.timeIntervalSince(lastStaleSchemaCheck) > 30 else { return }
-        lastStaleSchemaCheck = now
-        for database in Set(inUse.filter(\.isInternal).compactMap(knownDatabase)) {
-            guard case .loaded? = databaseStates[database], objectLoads[database] == nil,
-                  let loadedAt = objectsLoadedAt[database], SchemaCachePolicy.isStale(loadedAt: loadedAt, now: now) else { continue }
-            loadObjects(database: database, force: true)
-        }
-        let staleColumns = columnsLoadedAt.filter { (key: TableKey, loadedAt: Date) -> Bool in
-            key.databasePath.isInternal && SchemaCachePolicy.isStale(loadedAt: loadedAt, now: now)
-        }
-        if !staleColumns.isEmpty { Task { await loadColumns(Set(staleColumns.keys), recordingMisses: false) } }
-    }
-
-    /// After DDL run in a session of `catalog`: reloads the object lists of the databases `sql` names and drops the
-    /// cached columns of its tables.
+    /// After DDL run in a session of `catalog`: reloads the object lists of the databases `sql` names and what completion
+    /// knows of its tables.
     func schemaDidChange(after sql: String, catalog: String, currentDatabase: String?) {
         let change = SchemaChange(sql: sql, currentCatalog: catalog, currentDatabase: currentDatabase)
+        completionSchema.schemaDidChange(change)
         if change.changesCatalogList { Task { await loadCatalogs() } }
-        if change.changesDatabaseList { Task { await reloadDatabases() } }
-        for database in Set(change.databases.compactMap(knownDatabase)) where databaseStates[database] != nil {
-            loadObjects(database: database, force: true)
-        }
-        for key in change.tables {
-            columnCache[key] = nil
-            columnsLoadedAt[key] = nil
-            columnMisses[key] = nil
+        if change.changesDatabaseList { reloadDatabaseLists(after: change, catalog: catalog) }
+        for path in change.databases {
+            if DatabasePath(catalog: selectedCatalog, database: path.database) == path {
+                guard let name = listedName(path.database), databaseStates[name] != nil else { continue }
+                loadObjects(database: name, force: true)
+            } else {
+                Task { await completionSchema.reloadList(of: path) }
+            }
         }
     }
 
-    /// Loads the columns of `keys`: one query per internal database, one `DESC` per table of an external catalog. A table
-    /// missing from the answer is remembered as missing (`recordingMisses`) or dropped from the cache (a reload: it was
-    /// dropped on the server).
-    private func loadColumns(_ keys: Set<TableKey>, recordingMisses: Bool) async {
-        for (path, group) in Dictionary(grouping: keys, by: \.databasePath) {
-            let loadKey = path.description + "\u{1F}" + group.map(\.table).sorted().joined(separator: ",")
-            if let running = columnLoads[loadKey] {
-                await running.value
-                continue
-            }
-            let task = Task {
-                guard let columns = await queryColumns(of: group, in: path) else { return }
-                let loadedAt = Date()
-                for key in group {
-                    if let list = columns[key] {
-                        columnCache[key] = list
-                        columnsLoadedAt[key] = loadedAt
-                    } else if recordingMisses {
-                        columnMisses[key] = loadedAt
-                    } else {
-                        columnCache[key] = nil
-                        columnsLoadedAt[key] = nil
-                    }
-                }
-            }
-            columnLoads[loadKey] = task
-            await task.value
-            columnLoads[loadKey] = nil
-        }
+    /// The sidebar's spelling of a database: exactly that, or in another letter case.
+    private func listedName(_ name: String) -> String? {
+        databases.contains(name) ? name : databases.first { $0.caseInsensitiveCompare(name) == .orderedSame }
     }
 
-    /// The columns the server has for `keys` (all of one database), or `nil` when it could not be asked. StarRocks
-    /// compares names exactly, so they are sent as the object list spells them.
-    private func queryColumns(of keys: [TableKey], in path: DatabasePath) async -> [TableKey: [ColumnInfo]]? {
-        let snapshot = completionSnapshot(currentDatabase: nil, catalog: path.catalog)
-        let database = snapshot.databases(in: path.catalog)?.first { $0.caseInsensitiveCompare(path.database) == .orderedSame } ?? path.database
-        func name(of key: TableKey) -> String { snapshot.object(named: key.table, in: path.database)?.name ?? key.table }
-        var result: [TableKey: [ColumnInfo]] = [:]
-        if path.isInternal {
-            guard let columns = try? await client.columnsByTable(database: database, tables: keys.map(name)) else { return nil }
-            for (table, list) in columns { result[TableKey(database: database, table: table)] = list }
-        } else {
-            for key in keys {
-                guard let list = try? await client.describedColumns(catalog: path.catalog, database: database, table: name(of: key)),
-                      !list.isEmpty else { continue }
-                result[key] = list
+    /// `CREATE DATABASE crm` in `catalog`, `CREATE DATABASE lake.crm` in another.
+    private func reloadDatabaseLists(after change: SchemaChange, catalog: String) {
+        let named = catalogs.map(\.name).filter { (name: String) -> Bool in
+            change.databases.contains { $0.database == name.lowercased() || $0.catalog == name.lowercased() }
+        }
+        for changed in Set(named + [catalog]) {
+            if changed == selectedCatalog {
+                Task { await reloadDatabases() }
+            } else if completionSchema.hasDatabases(of: changed) {
+                Task { await loadDatabaseList(changed) }
             }
         }
-        return result
     }
 
     // MARK: Tabs
@@ -472,6 +422,7 @@ final class WorkspaceModel {
         if selectedTabID == tab.id {
             selectedTabID = tabs.indices.contains(index) ? tabs[index].id : tabs.last?.id
         }
+        completionContextDidChange()
     }
 
     func closeSelectedTab() {

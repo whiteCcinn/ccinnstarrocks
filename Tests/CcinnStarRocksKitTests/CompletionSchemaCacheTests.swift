@@ -181,6 +181,15 @@ struct ColumnPreloadPlanTests {
         #expect(ordinary.steps.count == 2 && ordinary.steps.last == .wholeDatabase)
     }
 
+    @Test func oldColumnsReloadOneByOneOrWithTheWholeDatabase() {
+        let few = Set((0..<3).map { key("t\($0)") })
+        #expect(ColumnPreloadPlan(index: index(100), reloading: few).steps == [.tables(["t0", "t1", "t2"])])
+        let many = Set((0..<50).map { key("t\($0)") })
+        #expect(ColumnPreloadPlan(index: index(100), reloading: many).steps == [.wholeDatabase])
+        #expect(ColumnPreloadPlan(index: index(20_000), reloading: many).steps.count == 7, "a huge database is never read as a whole")
+        #expect(ColumnPreloadPlan(index: index(100), reloading: [key("gone")]).steps.isEmpty)
+    }
+
     @Test func tablesThatDifferOnlyByCaseAreBothLoaded() {
         let objects: [SchemaSnapshot.ObjectEntry] = [.init(name: "Orders", kind: .table), .init(name: "orders", kind: .table)]
         let plan = ColumnPreloadPlan(index: SchemaIndex(database: "shop", objects: objects), named: [key("orders")]) { _ in false }

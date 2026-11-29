@@ -5,6 +5,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+
+- **Completion knows other catalogs:** the databases of `lake.`, the tables of `lake.web.` and the columns of `lake.web.events`. They load when the editor names them, never in the background, since every such question goes to a remote metastore.
+- **Columns are at hand before they are asked for:** those of the current database load in the background. StarRocks scans a whole database for any list of two tables or more, so the tables the editor names load one by one and the rest in a single query; a database of more than 2,000 tables is never read as a whole.
+- **Settings → General → SQL completion:** suggest while typing, keyword case, column qualification, table aliases; part of the settings backup. (Keyword case, qualification and aliases take effect with the new engine.)
+- 251 more functions in completion: dates, strings, JSON, VARIANT, bitmap and HLL, arrays, maps, percentiles.
+
+### Fixed
+
+- **Completion keeps up with typing.** The list narrows with every key, Backspace included, and Return or Tab insert the name typed; 1.5 waited 70 ms after each key, started over on the next one, and could insert an item of an older list.
+- **Names inside back-quotes and in the middle of a word** are completed, and the whole name is replaced. Names that start with digits (`2024_report`) and common table names are completed too.
+- **Columns of tables whose name has capitals.** StarRocks compares names exactly and 1.5 asked for them in lower case, so they were never found. Columns of more than 100 tables at once are no longer cut off.
+- **Reserved words are back-quoted:** columns named `text`, `json`, `read`, `check`, `groups` and 62 other words StarRocks does not accept as a name were completed without back-quotes.
+- **Schema stays current:** cached tables and columns reload after five minutes, DDL run in the editor reloads what it names, and a database whose list cannot be read is asked again after a minute instead of on every key. A new query tab knows its default database right away.
+
 ## [1.5.1] - 2026-11-19
 
 ### Fixed

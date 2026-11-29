@@ -37,6 +37,16 @@ public struct ColumnPreloadPlan: Sendable, Equatable {
         steps = Self.steps(named: named, others: others, relationCount: relations.count)
     }
 
+    /// For the cached columns of `stale` tables that are to be read again.
+    public init(index: SchemaIndex, reloading stale: Set<TableKey>) {
+        let relations = index.objects.filter { Self.isRelation($0.kind) }
+        let names = index.objects.map(\.name).filter { (name: String) -> Bool in
+            stale.contains(TableKey(catalog: index.catalog, database: index.database, table: name))
+        }
+        let readsWhole = names.count > Self.namedLimit && relations.count <= Self.tableLimit
+        steps = readsWhole ? [.wholeDatabase] : Self.tables(Array(names.prefix(Self.tableLimit)))
+    }
+
     private static func steps(named: [String], others: [String], relationCount: Int) -> [Step] {
         // A few new tables are not worth reading the whole database again.
         if named.count + others.count <= namedLimit { return tables(named + others) }
@@ -52,7 +62,7 @@ public struct ColumnPreloadPlan: Sendable, Equatable {
     }
 
     /// What has columns a query can name. External tables may ask a remote system, so only the editor's text loads them.
-    static func isRelation(_ kind: ObjectKind) -> Bool {
+    public static func isRelation(_ kind: ObjectKind) -> Bool {
         switch kind {
         case .table, .view, .asyncMaterializedView: true
         case .syncMaterializedView, .externalTable, .systemView: false
