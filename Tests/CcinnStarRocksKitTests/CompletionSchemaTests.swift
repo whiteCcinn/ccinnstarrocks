@@ -59,6 +59,27 @@ struct CompletionSchemaTests {
         }
     }
 
+    // Run from another database: the one created, altered or dropped is what changed.
+    @Test func databaseDdlNamesItsDatabase() {
+        for sql in ["CREATE DATABASE zoo", "CREATE DATABASE IF NOT EXISTS `zoo` PROPERTIES ('a' = 'b')", "DROP DATABASE zoo FORCE", "drop schema if exists zoo",
+                    "ALTER DATABASE zoo SET DATA QUOTA 10GB", "ALTER DATABASE `zoo` RENAME park", "RECOVER DATABASE zoo"] {
+            #expect(change(sql, database: "shop").databases.contains(DatabasePath(database: "zoo")), "\(sql)")
+        }
+        #expect(change("CREATE DATABASE", database: "shop").databases == [DatabasePath(database: "shop")])
+        #expect(change("CREATE DATABASE zoo", catalog: "lake", database: "shop").databases.contains(DatabasePath(catalog: "lake", database: "zoo")))
+        #expect(change("DROP DATABASE lake.zoo", database: "shop").databases.contains(DatabasePath(catalog: "lake", database: "zoo")))
+    }
+
+    @Test func onlyADroppedDatabaseIsGone() {
+        #expect(change("DROP DATABASE IF EXISTS `My zoo`", database: "shop").droppedDatabase == ServerDatabase(name: "My zoo"))
+        #expect(change("/* x */ DROP SCHEMA zoo", database: nil).droppedDatabase == ServerDatabase(name: "zoo"))
+        #expect(change("DROP DATABASE zoo", catalog: "lake", database: nil).droppedDatabase == ServerDatabase(catalog: "lake", name: "zoo"))
+        #expect(change("DROP DATABASE lake.zoo", database: nil).droppedDatabase == ServerDatabase(catalog: "lake", name: "zoo"))
+        for sql in ["CREATE DATABASE zoo", "DROP TABLE zoo", "DROP DATABASE", "ALTER DATABASE zoo SET DATA QUOTA 10GB", "DROP VIEW schema_log", "DROP DATABASE `"] {
+            #expect(change(sql, database: "shop").droppedDatabase == nil, "\(sql)")
+        }
+    }
+
     @Test func catalogDdlChangesTheCatalogList() {
         for sql in ["CREATE EXTERNAL CATALOG lake PROPERTIES ('type' = 'iceberg')", "DROP CATALOG lake", "drop catalog if exists lake"] {
             #expect(change(sql, database: "shop").changesCatalogList, "\(sql)")

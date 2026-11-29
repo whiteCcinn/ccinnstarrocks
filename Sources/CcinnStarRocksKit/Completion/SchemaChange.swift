@@ -9,6 +9,8 @@ public struct SchemaChange: Sendable, Equatable {
     public let tables: Set<TableKey>
     /// `CREATE`/`DROP`/`RECOVER DATABASE` (or `SCHEMA`), or a renamed one: a list of databases changed.
     public let changesDatabaseList: Bool
+    /// `DROP DATABASE`: the database that is gone, as written.
+    public let droppedDatabase: ServerDatabase?
     /// `CREATE EXTERNAL CATALOG`, `DROP CATALOG`: the list of catalogs changed.
     public let changesCatalogList: Bool
 
@@ -22,7 +24,9 @@ public struct SchemaChange: Sendable, Equatable {
         changesDatabaseList = Self.changesDatabaseList(words, isRenamed: Self.contains("RENAME", tokens, lexer))
         changesCatalogList = words.contains("CATALOG") && (words.first == "CREATE" || words.first == "DROP")
         let mentioned = SQLMentionedNames(tokens: tokens, lexer: lexer, currentCatalog: currentCatalog, currentDatabase: currentDatabase)
-        databases = mentioned.databases
+        let database = DatabaseStatement(tokens: tokens, lexer: lexer, currentCatalog: currentCatalog)
+        droppedDatabase = database?.isDrop == true ? database?.database : nil
+        databases = mentioned.databases.union([database?.database?.path].compactMap { $0 })
         tables = mentioned.tables
     }
 
@@ -33,6 +37,42 @@ public struct SchemaChange: Sendable, Equatable {
 
     private static func contains(_ word: String, _ tokens: [SQLToken], _ lexer: SQLLexer) -> Bool {
         tokens.contains { (token: SQLToken) -> Bool in token.kind == .keyword && lexer.text(of: token).uppercased() == word }
+    }
+}
+
+/// `CREATE`, `ALTER`, `DROP` or `RECOVER` `DATABASE` (`SCHEMA`), and the database it names, if it does.
+private struct DatabaseStatement {
+    let isDrop: Bool
+    let database: ServerDatabase?
+
+    /// From a statement's tokens without its comments; `nil` for any other statement.
+    init?(tokens: [SQLToken], lexer: SQLLexer, currentCatalog: String) {
+        func word(_ index: Int) -> String {
+            guard index < tokens.count, tokens[index].kind == .keyword || tokens[index].kind == .identifier else { return "" }
+            return lexer.text(of: tokens[index]).uppercased()
+        }
+        func name(_ index: Int) -> String? {
+            guard index < tokens.count, SQLMentionedNames.isName(tokens[index], lexer) else { return nil }
+            let value = lexer.identifierValue(of: tokens[index])
+            return value.isEmpty ? nil : value
+        }
+        guard ["CREATE", "ALTER", "DROP", "RECOVER"].contains(word(0)), ["DATABASE", "SCHEMA"].contains(word(1)) else { return nil }
+        isDrop = word(0) == "DROP"
+        var index = 2
+        if word(index) == "IF" {
+            index += 1
+            while ["NOT", "EXISTS"].contains(word(index)) { index += 1 }
+        }
+        guard let first = name(index) else {
+            database = nil
+            return
+        }
+        // `lake.crm`
+        if index + 1 < tokens.count, SQLMentionedNames.isDot(tokens[index + 1], lexer), let second = name(index + 2) {
+            database = ServerDatabase(catalog: first, name: second)
+        } else {
+            database = ServerDatabase(catalog: currentCatalog, name: first)
+        }
     }
 }
 

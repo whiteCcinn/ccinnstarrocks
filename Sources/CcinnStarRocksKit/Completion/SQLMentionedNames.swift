@@ -36,6 +36,8 @@ public struct SQLMentionedNames: Sendable, Equatable {
                 if parts.count > 4 { parts.removeFirst() }
                 index += 2
             }
+            // `crm.` or `lake.web.` at the cursor names a database before it names a table.
+            if index < tokens.count, Self.isDot(tokens[index], lexer) { insertDatabase(parts, catalog: currentCatalog) }
             insert(parts, catalog: currentCatalog, database: current)
         }
     }
@@ -55,13 +57,21 @@ public struct SQLMentionedNames: Sendable, Equatable {
         }
     }
 
+    private mutating func insertDatabase(_ parts: [String], catalog: String) {
+        switch parts.count {
+        case 1: databases.insert(DatabasePath(catalog: catalog, database: parts[0]))
+        case 2: databases.insert(DatabasePath(catalog: parts[0], database: parts[1]))
+        default: break
+        }
+    }
+
     private mutating func insert(catalog: String, database: String, table: String) {
         let key = TableKey(catalog: catalog, database: database, table: table)
         databases.insert(key.databasePath)
         tables.insert(key)
     }
 
-    private static func isName(_ token: SQLToken, _ lexer: SQLLexer) -> Bool {
+    static func isName(_ token: SQLToken, _ lexer: SQLLexer) -> Bool {
         switch token.kind {
         case .identifier, .quotedIdentifier: true
         case .keyword: !SQLKeywords.reserved.contains(lexer.text(of: token).uppercased())
@@ -69,7 +79,7 @@ public struct SQLMentionedNames: Sendable, Equatable {
         }
     }
 
-    private static func isDot(_ token: SQLToken, _ lexer: SQLLexer) -> Bool {
+    static func isDot(_ token: SQLToken, _ lexer: SQLLexer) -> Bool {
         token.kind == .punctuation && lexer.units[token.range.lowerBound] == 0x2E
     }
 }

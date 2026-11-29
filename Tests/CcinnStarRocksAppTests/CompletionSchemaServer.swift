@@ -238,7 +238,7 @@ final class CompletionSchemaHarness {
         store.focus(on: database.map { ServerDatabase(name: $0) }, text: text)
     }
 
-    func requested(_ database: String) { store.requested(in: ServerDatabase(name: database)) }
+    func requested(_ database: String) { store.requested(in: database) }
 
     func snapshot(_ database: String?) -> SchemaSnapshot {
         store.snapshot(currentCatalog: SQLText.defaultCatalog, currentDatabase: database)

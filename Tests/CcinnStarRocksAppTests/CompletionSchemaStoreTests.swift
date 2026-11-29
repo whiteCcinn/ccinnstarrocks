@@ -319,6 +319,50 @@ struct CompletionSchemaChangeTests {
         #expect(await harness.eventually { harness.snapshot("shop").relationshipsByTable.isEmpty })
     }
 
+    @Test func listsOfOtherDatabasesInUseReloadToo() async {
+        for text in ["SELECT * FROM crm.", "SELECT * FROM crm.leads l WHERE l.", "SELECT * FROM `CRM`.le"] {
+            let harness = harness()
+            harness.list(["leads"], in: "crm")
+            harness.publish("crm")
+            harness.store.requested(in: "shop", text: text)
+            await harness.settle()
+            #expect(harness.listLoads.isEmpty, "nothing is old yet")
+            harness.list(["leads", "added_elsewhere"], in: "crm")
+            harness.now += SchemaCachePolicy.maxAge + 100
+            harness.store.requested(in: "shop", text: text)
+            #expect(await harness.eventually { harness.snapshot("shop").object(named: "added_elsewhere", in: "crm") != nil }, "\(text)")
+        }
+    }
+
+    @Test func listsOfDatabasesNotInUseDoNotReload() async {
+        let harness = harness()
+        harness.list(["leads"], in: "crm")
+        harness.publish("crm")
+        harness.now += SchemaCachePolicy.maxAge + 100
+        harness.store.requested(in: "shop", text: "SELECT crm FROM orders")
+        #expect(await harness.eventually { harness.listLoads == ["shop"] })
+        await harness.settle()
+        #expect(harness.listLoads == ["shop"])
+    }
+
+    @Test func aDroppedDatabaseIsForgottenAtOnce() async {
+        await server.set("leads", [column("id")], in: "crm")
+        let harness = harness()
+        harness.list(["leads"], in: "crm")
+        harness.publish("crm")
+        await harness.store.load(columns: [key("leads", in: "crm"), key("orders")], databases: []).value
+        harness.store.schemaDidChange(change("DROP DATABASE crm"))
+        let snapshot = harness.snapshot("shop")
+        #expect(snapshot.objects(in: "crm") == nil)
+        #expect(snapshot.columns(database: "crm", table: "leads") == nil)
+        #expect(snapshot.columns(database: "shop", table: "orders") != nil)
+        // Created again by the next statement: its list is what the server says now.
+        harness.store.schemaDidChange(change("CREATE DATABASE crm"))
+        harness.list([], in: "crm")
+        harness.publish("crm")
+        #expect(harness.snapshot("shop").objects(in: "crm")?.isEmpty == true)
+    }
+
     @Test func refreshLoadsEverythingAgain() async {
         let harness = harness()
         await harness.store.load(columns: [key("orders"), key("gone")], databases: []).value
@@ -366,12 +410,12 @@ struct CompletionOldColumnsTests {
     }
 
     private func reloads(_ harness: CompletionSchemaHarness, in database: String?) async -> Bool {
-        harness.store.requested(in: database.map { ServerDatabase(name: $0) })
+        harness.store.requested(in: database)
         await harness.settle()
         let early = harness.columns("shop", "orders")
         #expect(early == ["id"], "not before it is old")
         harness.now += SchemaCachePolicy.maxAge + 100
-        harness.store.requested(in: database.map { ServerDatabase(name: $0) })
+        harness.store.requested(in: database)
         return await harness.eventually { harness.columns("shop", "orders") == ["id", "paid_at"] }
     }
 
@@ -758,7 +802,7 @@ struct CompletionExternalCatalogTests {
         harness.objectLists[web.description] = CompletionSchemaHarness.tables(["events"], in: web, kind: .view)
             + CompletionSchemaHarness.tables(["pages"], in: web, kind: .table)
         harness.publish(web)
-        for _ in 0..<3 { harness.store.requested(in: web) }
+        for _ in 0..<3 { harness.store.requested(in: web.name, catalog: web.catalog) }
         await harness.settle()
         #expect(await server.columnQueries.isEmpty)
         #expect(await server.knowledgeReads == 0)
@@ -774,7 +818,7 @@ struct CompletionExternalCatalogTests {
         await harness.store.load(columns: [events], databases: []).value
         let queries = await server.columnQueries.count
         harness.now += SchemaCachePolicy.maxAge * 10
-        harness.store.requested(in: web, databases: [web.path])
+        harness.store.requested(in: web.name, catalog: web.catalog, text: "SELECT * FROM lake.web.events JOIN web.pages")
         await harness.settle()
         #expect(harness.listLoads == ["lake.web"])
         #expect(await server.columnQueries.count == queries)
