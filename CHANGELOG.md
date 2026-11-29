@@ -7,10 +7,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 
+- **Completion reads StarRocks' grammar.** 1.5 guessed from the last keyword; now the statement is read the way the server does, also while it is unfinished, and only what may stand at the cursor is listed:
+  - columns of the tables in scope: subqueries, common tables, derived and LATERAL tables, each branch of a UNION; qualified with the alias where a name is ambiguous;
+  - after a finished condition `AND`, `OR` and the clauses that may follow, in the order the grammar has them: `PARTITION BY` is not offered after `DISTRIBUTED BY`, and an outer `JOIN` asks for its `ON`;
+  - `JOIN` offers the tables that join, with their condition, from foreign keys, the knowledge base's confirmed relationships and names; `ON` offers the condition;
+  - `GROUP BY` the columns of the SELECT list, `ORDER BY` and `HAVING` its aliases, `INSERT INTO t (` every column at once, `SET` those not set yet, `USING` those both tables have, `* EXCLUDE (` those of the sources;
+  - `CREATE TABLE` and materialized views: types, keys, distribution, partitions, properties by name; `ROUTINE LOAD`, `SUBMIT TASK`, `REFRESH`, `EXPORT`, `BACKUP`, `LOAD LABEL` and the other StarRocks statements up to the names they take;
+  - materialized views where only those fit; catalogs wherever a table name starts.
+
+  Every keyword offered at every place of 136 statements was put to the parser of 4.1.7: 4,011 offers, none refused.
 - **Completion knows other catalogs:** the databases of `lake.`, the tables of `lake.web.` and the columns of `lake.web.events`. They load when the editor names them, never in the background, since every such question goes to a remote metastore.
 - **Columns are at hand before they are asked for:** those of the current database load in the background. StarRocks scans a whole database for any list of two tables or more, so the tables the editor names load one by one and the rest in a single query; a database of more than 2,000 tables is never read as a whole.
-- **Settings → General → SQL completion:** suggest while typing, keyword case, column qualification, table aliases; part of the settings backup. (Keyword case, qualification and aliases take effect with the new engine.)
+- **Settings → General → SQL completion:** suggest while typing, keyword case, column qualification, table aliases; part of the settings backup.
 - 251 more functions in completion: dates, strings, JSON, VARIANT, bitmap and HLL, arrays, maps, percentiles.
+
+### Changed
+
+- **The list shows more and gets in the way less:** matched letters are highlighted, a column shows its type, key and comment, a function its signature. Where a list opens on its own after `WHERE ` or a comma nothing is selected, so Return still breaks the line; what you typed in full comes first, whatever it is; Escape keeps the list closed for that name. ⌃Space pressed twice searches every loaded database.
+- Keywords and functions follow the letter case of the statement, functions go in with their parentheses, and `FROM ` or `lake.` leads straight to the next list. Accepting a completion is one undo step.
+- Letters match words: `oit` finds `order_items`, `custid` finds `customer_id`. What you use often comes first among equals.
 
 ### Fixed
 
