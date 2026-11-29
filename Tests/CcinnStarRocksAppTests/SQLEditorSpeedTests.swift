@@ -241,6 +241,25 @@ struct SQLEditorSpeedTests {
         }
     }
 
+    /// What was far away is coloured when an edit above moves it into view.
+    @Test func textThatMovesIntoViewIsColoured() async {
+        let editor = FollowedEditor(String(repeating: Self.script, count: 900), scrolls: true)
+        guard let storage = editor.textView.textStorage else { return }
+        let middle = editor.length / 2
+        editor.textView.scrollRangeToVisible(NSRange(location: middle, length: 0))
+        await editor.check("scrolled")
+        for removed in [1_500, 3_000, 6_000, 12_000] {
+            storage.replaceCharacters(in: NSRange(location: middle - 14_000, length: removed), with: "")
+            editor.textView.didChangeText()
+            await editor.check("removed \(removed) above")
+        }
+        for added in [3_000, 12_000] {
+            storage.replaceCharacters(in: NSRange(location: 100, length: 0), with: String(repeating: "SELECT 'a' -- b\n", count: added / 16))
+            editor.textView.didChangeText()
+            await editor.check("added \(added) above")
+        }
+    }
+
     @Test func aTextBeyondTheLimitIsNeitherColouredNorSplit() throws {
         let storage = NSTextStorage(string: "SELECT 1; SELECT 2")
         let text = SQLEditorText(lengthLimit: 20)
