@@ -49,7 +49,8 @@ final class ObjectDetailModel {
     }
 
     private(set) var object: DatabaseObject
-    unowned let workspace: WorkspaceModel
+    /// Strong, as in `SQLTabModel`: a load or an action can end after its window closed.
+    let workspace: WorkspaceModel
     private(set) var section: Section = .overview
 
     var columns: Loadable<[ColumnInfo]> = .idle
@@ -68,6 +69,10 @@ final class ObjectDetailModel {
     var actionInFlight = false
     var inspected: InspectedValue?
     private var pollTask: Task<Void, Never>?
+    /// What is being loaded, each by a number of its own.
+    private var loads: [UInt64: Task<Void, Never>] = [:]
+    private var loadCounter: UInt64 = 0
+    private var isClosed = false
 
     init(object: DatabaseObject, workspace: WorkspaceModel) {
         self.object = object
@@ -144,14 +149,31 @@ final class ObjectDetailModel {
     // MARK: Loaders
 
     private func run<Value>(_ assign: @escaping (Loadable<Value>) -> Void, _ body: @escaping @MainActor () async throws -> Value) {
+        guard !isClosed else { return }
         assign(.loading)
-        Task {
+        startLoad {
             do {
                 assign(.loaded(try await body()))
             } catch {
                 assign(.failed(describe(error)))
             }
         }
+    }
+
+    private func startLoad(_ body: @escaping @MainActor () async -> Void) {
+        loadCounter &+= 1
+        let load = loadCounter
+        loads[load] = Task {
+            await body()
+            loads[load] = nil
+        }
+    }
+
+    /// Stops everything when the tab closes.
+    func close() {
+        isClosed = true
+        pollTask?.cancel()
+        for load in loads.values { load.cancel() }
     }
 
     func loadColumns() {
@@ -223,8 +245,9 @@ final class ObjectDetailModel {
     // MARK: Materialized view actions
 
     func refreshStatus() {
+        guard !isClosed else { return }
         let object = object
-        Task {
+        startLoad { [self] in
             if let status = try? await client.materializedViewStatus(database: object.database, name: object.name) {
                 mvStatus = status
                 schedulePollingIfRefreshing()
@@ -251,6 +274,7 @@ final class ObjectDetailModel {
     }
 
     private func perform(_ success: String, _ action: @escaping @Sendable (StarRocksClient, DatabaseObject) async throws -> Void) {
+        guard !isClosed else { return }
         actionInFlight = true
         let (client, object) = (client, object)
         Task {
@@ -271,7 +295,7 @@ final class ObjectDetailModel {
     /// While a refresh runs, poll status and runs every 3 s (stops when the tab section changes or it finishes).
     private func schedulePollingIfRefreshing() {
         let refreshing = mvStatus?.health == .refreshing || (taskRuns.value?.contains { $0.isActive } ?? false)
-        guard refreshing, pollTask == nil else { return }
+        guard refreshing, !isClosed, pollTask == nil else { return }
         pollTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(3))
             guard let self, !Task.isCancelled else { return }

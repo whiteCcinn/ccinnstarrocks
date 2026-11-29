@@ -94,6 +94,11 @@ final class WorkspaceModel {
     @ObservationIgnored private var otherObjectLoads: [ServerDatabase: Task<Void, Never>] = [:]
     private var sqlTabCounter = 0
     private var toastTask: Task<Void, Never>?
+    /// Lists of catalogs and databases being loaded, each by a number of its own.
+    @ObservationIgnored private var listLoads: [UInt64: Task<Void, Never>] = [:]
+    @ObservationIgnored private var listLoadCounter: UInt64 = 0
+    /// The window closed: what its tabs still do ends, and nothing new starts.
+    @ObservationIgnored private(set) var isShutDown = false
 
     /// `historyDirectory` and `knowledge`: the app's own, unless a test passes others.
     init(profile: ConnectionProfile, client: StarRocksClient, historyDirectory: URL? = nil, knowledge: KnowledgeStore = KnowledgeStore()) {
@@ -118,22 +123,42 @@ final class WorkspaceModel {
     // MARK: Lifecycle
 
     func start() {
-        Task { await loadCatalogs() }
-        Task { await reloadDatabases() }
+        inBackground { await $0.loadCatalogs() }
+        inBackground { await $0.reloadDatabases() }
     }
 
+    /// The window closes. Tabs and their work refer to the workspace: letting go of them here is what releases it, once
+    /// the last of their statements and exports has ended.
     func shutdown() {
+        guard !isShutDown else { return }
+        isShutDown = true
         for tab in tabs { closeResources(of: tab) }
         tabs.removeAll()
+        for load in objectLoads.values { load.cancel() }
+        for load in otherObjectLoads.values { load.cancel() }
+        for load in listLoads.values { load.cancel() }
+        toastTask?.cancel()
         completionSchema.stop()
         completionUsage.stop()
         let client = client
         Task.detached { await client.close() }
     }
 
+    /// Loads lists until done, or the window closes.
+    private func inBackground(_ load: @escaping @MainActor (WorkspaceModel) async -> Void) {
+        guard !isShutDown else { return }
+        listLoadCounter &+= 1
+        let id = listLoadCounter
+        listLoads[id] = Task {
+            await load(self)
+            listLoads[id] = nil
+        }
+    }
+
     // MARK: Catalog tree
 
     func loadCatalogs() async {
+        guard !isShutDown else { return }
         if let catalogs = try? await client.catalogs(), !catalogs.isEmpty { self.catalogs = catalogs }
     }
 
@@ -146,10 +171,11 @@ final class WorkspaceModel {
         databaseStates.removeAll()
         expandedDatabases.removeAll()
         databases = []
-        Task { await reloadDatabases() }
+        inBackground { await $0.reloadDatabases() }
     }
 
     func reloadDatabases() async {
+        guard !isShutDown else { return }
         isLoadingDatabases = true
         defer { isLoadingDatabases = false }
         let catalog = selectedCatalog
@@ -175,9 +201,9 @@ final class WorkspaceModel {
 
     func refreshAll() {
         completionSchema.reset()
-        Task {
-            await loadCatalogs()
-            await reloadDatabases()
+        inBackground {
+            await $0.loadCatalogs()
+            await $0.reloadDatabases()
         }
     }
 
@@ -191,6 +217,7 @@ final class WorkspaceModel {
     }
 
     func loadObjects(database: String, force: Bool = false) {
+        guard !isShutDown else { return }
         if !force, let state = databaseStates[database], case .loaded = state { return }
         if objectLoads[database] != nil, !force { return }
         if databaseStates[database] == nil { databaseStates[database] = .loading }
@@ -242,6 +269,7 @@ final class WorkspaceModel {
 
     /// Loads a catalog's databases for completion.
     private func loadDatabaseList(_ catalog: String) async {
+        guard !isShutDown else { return }
         do {
             completionSchema.setDatabases(try await client.databases(catalog: catalog), in: catalog)
         } catch {
@@ -252,6 +280,7 @@ final class WorkspaceModel {
     /// Loads a database's object list for completion, unless it has it (`reload`: even then). A running load counts. The
     /// sidebar shows what loads for its own catalog.
     private func loadObjectList(_ database: ServerDatabase, reload: Bool) async {
+        guard !isShutDown else { return }
         guard database.catalog == selectedCatalog else { return await loadOtherObjectList(database, reload: reload) }
         if objectLoads[database.name] == nil, reload || !completionSchema.hasList(of: database) {
             loadObjects(database: database.name, force: true)
@@ -291,16 +320,17 @@ final class WorkspaceModel {
     /// After DDL run in a session of `catalog`: reloads the object lists of the databases `sql` names and what completion
     /// knows of its tables.
     func schemaDidChange(after sql: String, catalog: String, currentDatabase: String?) {
+        guard !isShutDown else { return }
         let change = SchemaChange(sql: sql, currentCatalog: catalog, currentDatabase: currentDatabase)
         completionSchema.schemaDidChange(change)
-        if change.changesCatalogList { Task { await loadCatalogs() } }
+        if change.changesCatalogList { inBackground { await $0.loadCatalogs() } }
         if change.changesDatabaseList { reloadDatabaseLists(after: change, catalog: catalog) }
         for path in change.databases {
             if DatabasePath(catalog: selectedCatalog, database: path.database) == path {
                 guard let name = listedName(path.database), databaseStates[name] != nil else { continue }
                 loadObjects(database: name, force: true)
             } else {
-                Task { await completionSchema.reloadList(of: path) }
+                inBackground { await $0.completionSchema.reloadList(of: path) }
             }
         }
     }
@@ -317,9 +347,9 @@ final class WorkspaceModel {
         }
         for changed in Set(named + [catalog]) {
             if changed == selectedCatalog {
-                Task { await reloadDatabases() }
+                inBackground { await $0.reloadDatabases() }
             } else if completionSchema.hasDatabases(of: changed) {
-                Task { await loadDatabaseList(changed) }
+                inBackground { await $0.loadDatabaseList(changed) }
             }
         }
     }
@@ -346,9 +376,7 @@ final class WorkspaceModel {
         }
         let model = ObjectDetailModel(object: object, workspace: self)
         if let section { model.select(section) }
-        let tab = WorkspaceTab(kind: .object(model))
-        tabs.append(tab)
-        selectedTabID = tab.id
+        add(WorkspaceTab(kind: .object(model)))
     }
 
     @discardableResult
@@ -356,9 +384,7 @@ final class WorkspaceModel {
         sqlTabCounter += 1
         let context = catalog.map { ($0, database) } ?? sidebarContextHint(database: database)
         let model = SQLTabModel(title: "Query \(sqlTabCounter)", text: text, database: context.1, catalog: context.0, workspace: self)
-        let tab = WorkspaceTab(kind: .sql(model))
-        tabs.append(tab)
-        selectedTabID = tab.id
+        add(WorkspaceTab(kind: .sql(model)))
         if run { model.runAll() }
         return model
     }
@@ -372,9 +398,7 @@ final class WorkspaceModel {
             selectedTabID = existing.id
             return
         }
-        let tab = WorkspaceTab(kind: .knowledge(KnowledgeTabModel(workspace: self, database: database)))
-        tabs.append(tab)
-        selectedTabID = tab.id
+        add(WorkspaceTab(kind: .knowledge(KnowledgeTabModel(workspace: self, database: database))))
     }
 
     func openOperations(section: OperationsModel.Section = .running) {
@@ -382,7 +406,7 @@ final class WorkspaceModel {
             model.section = section
             return
         }
-        addOperationsTab(OperationsModel(workspace: self, section: section))
+        add(WorkspaceTab(kind: .operations(OperationsModel(workspace: self, section: section))))
     }
 
     /// Loads of one database and/or type (`STREAM_LOAD`, …); other filters are reset.
@@ -391,7 +415,8 @@ final class WorkspaceModel {
             model.show(.loads, database: database, loadType: type, setsLoadScope: true)
             return
         }
-        addOperationsTab(OperationsModel(workspace: self, section: .loads, database: database, loadFilter: LoadFilter(type: type)))
+        let model = OperationsModel(workspace: self, section: .loads, database: database, loadFilter: LoadFilter(type: type))
+        add(WorkspaceTab(kind: .operations(model)))
     }
 
     /// Selects the existing Operations tab (one per window) and returns its model.
@@ -405,8 +430,9 @@ final class WorkspaceModel {
         return nil
     }
 
-    private func addOperationsTab(_ model: OperationsModel) {
-        let tab = WorkspaceTab(kind: .operations(model))
+    /// Shows a new tab; after the window closed it is closed at once, as nothing would let go of it later.
+    private func add(_ tab: WorkspaceTab) {
+        guard !isShutDown else { return closeResources(of: tab) }
         tabs.append(tab)
         selectedTabID = tab.id
     }
@@ -442,7 +468,7 @@ final class WorkspaceModel {
         case let .sql(model): model.close()
         case let .operations(model): model.close()
         case let .knowledge(model): model.stopWatching()
-        case .object: break
+        case let .object(model): model.close()
         }
     }
 
@@ -466,13 +492,15 @@ final class WorkspaceModel {
 
     // MARK: Feedback
 
+    /// Goes nowhere once the window closed.
     func showToast(_ message: String, isError: Bool = false) {
+        guard !isShutDown else { return }
         toast = Toast(message: message, isError: isError)
         toastTask?.cancel()
-        toastTask = Task {
+        toastTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(isError ? 5 : 2.5))
             guard !Task.isCancelled else { return }
-            toast = nil
+            self?.toast = nil
         }
     }
 }

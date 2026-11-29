@@ -147,11 +147,13 @@ final class SQLTabModel {
         let continuation: CheckedContinuation<Bool, Never>
     }
 
-    unowned let workspace: WorkspaceModel
+    /// Strong: a statement or an export can end after its window closed. The workspace lets go of its tabs when it shuts
+    /// down, so nothing is kept once the tab's work has ended.
+    let workspace: WorkspaceModel
     private let session: SQLSession
-    /// Outlives the workspace: a statement that ends after its window closed is recorded all the same.
     private let history: QueryHistoryStore
     private var runTask: Task<Void, Never>?
+    /// The tab was closed: what still runs ends, and nothing new starts.
     @ObservationIgnored private var isClosed = false
     private var lintTask: Task<Void, Never>?
     private var editorEditPending = false
@@ -379,12 +381,13 @@ final class SQLTabModel {
 
     func stop() {
         guard isRunning else { return }
-        Task { await session.cancel() }
+        // Not the tab: the KILL has seconds to take effect, and a window closed meanwhile need not wait for it.
+        Task { [session] in await session.cancel() }
     }
 
     /// Runs statements sequentially; stops at the first error.
     private func run(_ statements: [PlannedStatement]) {
-        guard !isRunning, !statements.isEmpty else { return }
+        guard !isRunning, !isClosed, !statements.isEmpty else { return }
         serverDiagnostics = []
         runAnchors = statements.map { statement in
             statement.editorOffset.map { $0..<($0 + max(0, statement.sql.utf16.count - statement.prefixLength)) }
@@ -406,6 +409,7 @@ final class SQLTabModel {
                 guard confirmed else { return }
             }
             for (index, statement) in statements.enumerated() {
+                guard !isClosed else { break }
                 let succeeded = await execute(statement, index: index)
                 if !succeeded || Task.isCancelled { break }
             }
@@ -446,7 +450,7 @@ final class SQLTabModel {
             if let rowSet = outcome.rowSet { historyEntry.rowCount = rowSet.rows.count }
             historyEntry.affectedRows = results.reduce(0) { $0 &+ $1.affectedRows }
             setContext(database: await session.database, catalog: await session.catalog)
-            if !isClosed, kind == .definition || kind == .use { refreshSidebar(after: sql) }
+            if kind == .definition || kind == .use { refreshSidebar(after: sql) }
         } catch {
             outcome.errorMessage = describe(error)
             outcome.errorCode = (error as? StarRocksError)?.code
@@ -493,7 +497,7 @@ final class SQLTabModel {
     /// After DDL: reloads the object lists of every database the statement names and drops the cached columns of its
     /// tables, so the sidebar and completion show the change.
     private func refreshSidebar(after sql: String) {
-        guard SessionContextChange.parse(sql) == nil else { return }
+        guard !isClosed, SessionContextChange.parse(sql) == nil else { return }
         workspace.schemaDidChange(after: sql, catalog: catalog, currentDatabase: database)
     }
 
@@ -503,22 +507,22 @@ final class SQLTabModel {
         guard newDatabase != database || newCatalog != catalog else { return }
         database = newDatabase
         catalog = newCatalog
-        // A statement can end after the tab and its window are closed, when the workspace may be gone.
         if !isClosed { workspace.completionContextDidChange() }
     }
 
     /// Changes the session database (`USE`).
     func use(database name: String) {
-        guard !isRunning else { return }
+        guard !isRunning, !isClosed else { return }
         isRunning = true
         Task {
             defer { isRunning = false }
+            guard !isClosed else { return }
             do {
                 // Databases in the menu belong to the sidebar's catalog.
                 _ = try await session.run("USE \(SQLText.qualified(workspace.selectedCatalog, name))")
                 setContext(database: await session.database, catalog: await session.catalog)
             } catch {
-                if !isClosed { workspace.showToast(describe(error), isError: true) }
+                workspace.showToast(describe(error), isError: true)
             }
         }
     }

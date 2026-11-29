@@ -58,6 +58,7 @@ final class WindowSession {
         // A connect still in flight (double-click, a second Connect) would otherwise finish later and leave a live
         // client behind, and its progress would overwrite this connect's status.
         connectTask?.cancel()
+        workspace?.shutdown()
         connectGeneration += 1
         let generation = connectGeneration
         phase = .connecting(name: name, status: "Connecting…")
