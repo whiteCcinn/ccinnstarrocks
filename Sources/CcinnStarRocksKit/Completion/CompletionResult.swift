@@ -98,6 +98,11 @@ public struct CompletionResult: Sendable {
     /// Digits may start a name here (after `FROM`, after a dot); elsewhere `20` is a number and matches nothing.
     let allowsNumericName: Bool
     let pool: CompletionPool
+    /// How the server reads the text.
+    let dollarQuotedBlocks: Bool
+    /// What the engine found to be no name here, reading the text with the quote closed: the pool is of the text read with
+    /// the quote open, which may be another statement.
+    let refused: Set<CompletionNames.Question>
 
     public init(replacementRange: Range<Int>, prefix: String, items: [CompletionItem], missingColumns: [TableKey] = [],
                 missingDatabases: [DatabasePath] = [], missingCatalogs: [String] = [], autoOpen: CompletionAutoOpen = .whenTyping,
@@ -110,7 +115,7 @@ public struct CompletionResult: Sendable {
 
     init(replacementRange: Range<Int>, prefix: String, items: [CompletionItem], missingColumns: [TableKey],
          missingDatabases: [DatabasePath], missingCatalogs: [String], autoOpen: CompletionAutoOpen, isQuoted: Bool,
-         allowsNumericName: Bool, pool: CompletionPool) {
+         allowsNumericName: Bool, pool: CompletionPool, dollarQuotedBlocks: Bool = false, refused: Set<CompletionNames.Question> = []) {
         self.replacementRange = replacementRange
         self.prefix = prefix
         self.items = items
@@ -121,6 +126,8 @@ public struct CompletionResult: Sendable {
         self.isQuoted = isQuoted
         self.allowsNumericName = allowsNumericName
         self.pool = pool
+        self.dollarQuotedBlocks = dollarQuotedBlocks
+        self.refused = refused
     }
 
     /// This result for a text with `offset` more UTF-16 units before the text it was computed for (the editor sends
@@ -130,7 +137,7 @@ public struct CompletionResult: Sendable {
         return CompletionResult(replacementRange: (replacementRange.lowerBound + offset)..<(replacementRange.upperBound + offset),
                                 prefix: prefix, items: items, missingColumns: missingColumns, missingDatabases: missingDatabases,
                                 missingCatalogs: missingCatalogs, autoOpen: autoOpen, isQuoted: isQuoted,
-                                allowsNumericName: allowsNumericName, pool: pool)
+                                allowsNumericName: allowsNumericName, pool: pool, dollarQuotedBlocks: dollarQuotedBlocks, refused: refused)
     }
 
     public var needsMoreSchema: Bool { !missingColumns.isEmpty || !missingDatabases.isEmpty || !missingCatalogs.isEmpty }
@@ -158,15 +165,24 @@ public struct CompletionResult: Sendable {
             guard belongs else { return nil }
         }
         let names = CompletionNames(text)
-        let end = isQuoted ? names.endOfQuotedName(openedAt: start, cursor: cursor) : names.endOfPlainName(openedAt: start, cursor: cursor)
+        let end: Int
+        if isQuoted {
+            let name = names.quotedName(openedAt: start, cursor: cursor, dollarQuotedBlocks: dollarQuotedBlocks) { (question: CompletionNames.Question) -> Bool in
+                !refused.contains(question) && pool.answers(question)
+            }
+            guard let name else { return nil }
+            end = name.end
+        } else {
+            end = names.endOfPlainName(openedAt: start, cursor: cursor)
+        }
         let prefix = text.substring(with: NSRange(location: nameStart, length: cursor - nameStart))
         let items = !isQuoted && !allowsNumericName && Self.isNumber(prefix)
             ? [] : CompletionRanking.rank(pool, prefix: prefix, limit: limit, quoted: isQuoted,
-                                          separated: start == end && names.continuesName(at: end))
+                                          separated: end <= nameStart && names.continuesName(at: end))
         return CompletionResult(replacementRange: start..<end, prefix: prefix, items: items,
                                 missingColumns: missingColumns, missingDatabases: missingDatabases,
                                 missingCatalogs: missingCatalogs, autoOpen: autoOpen, isQuoted: isQuoted,
-                                allowsNumericName: allowsNumericName, pool: pool)
+                                allowsNumericName: allowsNumericName, pool: pool, dollarQuotedBlocks: dollarQuotedBlocks, refused: refused)
     }
 
     /// `20`, `1e5` (and `1e` on the way there): the server reads it as a number. A digit followed by any other letter
