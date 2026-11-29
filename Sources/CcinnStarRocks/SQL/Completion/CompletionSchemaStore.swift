@@ -270,7 +270,7 @@ final class CompletionSchemaStore {
         let wantedCatalogs = Set(missingCatalogs.compactMap(listedCatalog) + wanted.compactMap { listedCatalog($0.catalog) }).filter(mayLoadDatabases)
         let loads = startColumnLoads(ready)
         return Task { [weak self] in
-            for catalog in wantedCatalogs.sorted() { await self?.loadDatabaseList(catalog) }
+            for catalog in wantedCatalogs.sorted() where self?.isStopped == false { await self?.loadDatabaseList(catalog) }
             for database in self?.missingLists(of: wanted) ?? [] { await self?.loadObjectList(database, false) }
             let late = self?.startColumnLoads(Array(waiting)) ?? []
             for load in loads + late { await load.value }
@@ -316,6 +316,8 @@ final class CompletionSchemaStore {
         do {
             var found: [TableKey: [ColumnInfo]] = [:]
             for (database, tables) in serverNames(of: keys) {
+                // The window can close between the load being made and its beginning: a closed connection is not asked.
+                guard !isStopped, !Task.isCancelled else { return }
                 let answer = try await loader.columns(database, tables)
                 found.merge(byKey(answer, in: database)) { (first: [ColumnInfo], _: [ColumnInfo]) -> [ColumnInfo] in first }
             }
