@@ -160,6 +160,28 @@ struct SQLCompletionSourceTests {
         #expect(deliveries.results.count <= 4)
     }
 
+    // Nothing loaded: only the tab's database is another one.
+    @Test func aUseIsFollowedAlsoWhereNothingLoads() async throws {
+        let harness = await movingHarness()
+        await harness.store.load(columns: [key("orders", in: "crm")], databases: []).value
+        await server.refuseColumns(StarRocksError(.server, "SELECT command denied", code: 1142))
+        await server.hold()
+        let tab = Tab()
+        let deliveries = Deliveries()
+        let text = "SELECT * FROM orders o WHERE o."
+        let request = CompletionRequest(text: text, cursor: text.utf16.count)
+        let task = try #require(source(harness).complete(request, in: { tab.session }, options: CompletionOptions()) { deliveries.results.append($0) })
+        #expect(await harness.eventually { await !server.heldQueries.isEmpty })
+        let version = harness.store.version
+        tab.database = "crm"
+        await server.stopHolding()
+        await server.release()
+        await task.value
+        #expect(harness.store.version == version)
+        #expect(deliveries.results.count == 2)
+        #expect(deliveries.labels.last?.contains("only_in_crm") == true)
+    }
+
     @Test func aChangeOfCatalogMeanwhileIsFollowed() async throws {
         let harness = harness()
         await server.hold()
