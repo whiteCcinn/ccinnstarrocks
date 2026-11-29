@@ -35,6 +35,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Columns of tables whose name has capitals.** StarRocks compares names exactly and 1.5 asked for them in lower case, so they were never found. Columns of more than 100 tables at once are no longer cut off.
 - **Reserved words are back-quoted:** columns named `text`, `json`, `read`, `check`, `groups` and 62 other words StarRocks does not accept as a name were completed without back-quotes.
 - **Schema stays current:** cached tables and columns reload after five minutes, DDL run in the editor reloads what it names, and a database whose list cannot be read is asked again after a minute instead of on every key. A new query tab knows its default database right away.
+- **Closing a window while its work goes on** (a statement being started, an export, a refresh or an action of the Operations tab, an object's details) could end the app.
 
 ## [1.5.1] - 2026-11-19
 
