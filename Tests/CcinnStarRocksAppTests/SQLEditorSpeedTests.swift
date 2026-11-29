@@ -172,6 +172,26 @@ struct SQLEditorSpeedTests {
         await editor.check("rendered")
     }
 
+    /// The text the editor writes to the binding comes back with the next update, as the same string: it is not compared,
+    /// however long it is. In optimised builds it was, as another object than the one remembered.
+    @Test func whatTheEditorWroteIsNotComparedWithItsText() {
+        let editor = FollowedEditor(String(repeating: Self.script, count: 100))
+        editor.harness.render()
+        let before = editor.harness.coordinator.shownText.comparisons
+        for _ in 0..<5 {
+            editor.textView.insertText("x", replacementRange: NSRange(location: 4, length: 0))
+            editor.harness.render()
+        }
+        editor.textView.deleteBackward(nil)
+        editor.harness.render()
+        #expect(editor.harness.coordinator.shownText.comparisons == before)
+        editor.harness.text = String(decoding: Array(editor.text.utf8), as: UTF8.self)
+        editor.harness.render()
+        #expect(editor.harness.coordinator.shownText.comparisons == before + 1, "another string with the same letters is, once")
+        editor.harness.render()
+        #expect(editor.harness.coordinator.shownText.comparisons == before + 1)
+    }
+
     /// Whatever is done in whatever order.
     @Test(arguments: 0..<5)
     func randomEditing(seed: Int) async {

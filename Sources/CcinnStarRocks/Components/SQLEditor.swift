@@ -137,8 +137,7 @@ struct SQLEditor: NSViewRepresentable {
         /// What the text storage holds, lexed.
         let editorText: SQLEditorText
         private let highlighter: SQLHighlighter
-        /// The string last seen to be what the text storage holds, while it still is.
-        private var shownText: NSString?
+        private(set) var shownText = ShownText()
         private lazy var completion = SQLCompletionController(host: self)
         private var observers: [any NSObjectProtocol] = []
 
@@ -183,7 +182,7 @@ struct SQLEditor: NSViewRepresentable {
             let edit = SQLTextEdit.made(in: textStorage.mutableString, editedRange: editedRange, changeInLength: delta)
                 ?? SQLTextEdit(range: 0..<Int.max, replacementLength: 0)
             MainActor.assumeIsolated {
-                shownText = nil
+                shownText.forget()
                 if let storage = textView?.textStorage {
                     let isFollowed = editorText.follow(edit, in: storage)
                     highlighter.follow(isFollowed ? edit : nil)
@@ -212,13 +211,13 @@ struct SQLEditor: NSViewRepresentable {
                 return
             }
             let text = editor.text
-            if !shows(text, in: storage) {
+            if !shownText.matches(text, in: storage) {
                 hideCompletions()
                 isApplyingBinding = true
                 textView.string = text
                 isApplyingBinding = false
                 pendingEdits.removeAll()
-                shownText = text as NSString
+                shownText.note(text)
                 // The model's diagnostics already describe the new text.
                 diagnostics = editor.diagnostics
                 textView.setSelectedRange(NSRange(location: min(editor.selection.location, storage.length), length: 0))
@@ -232,16 +231,6 @@ struct SQLEditor: NSViewRepresentable {
                 textView.setSelectedRange(selection)
                 textView.scrollRangeToVisible(selection)
             }
-        }
-
-        /// Whether the text view holds exactly `text`. Comparing costs the length of the text, so it is done once for a
-        /// string: the one the editor wrote to the binding comes back with every update.
-        private func shows(_ text: String, in storage: NSTextStorage) -> Bool {
-            let text = text as NSString
-            if text === shownText { return true }
-            guard storage.length == text.length, storage.mutableString.isEqual(to: text as String) else { return false }
-            shownText = text
-            return true
         }
 
         var hasPendingEdits: Bool { !pendingEdits.isEmpty }
@@ -264,7 +253,7 @@ struct SQLEditor: NSViewRepresentable {
             // Before the text: the model adjusts its diagnostics for exactly these edits.
             parent.onEdit?(edits)
             let text = textView.string
-            shownText = text as NSString
+            shownText.note(text)
             parent.text = text
             textChanged()
             completion.didEdit(edits)
