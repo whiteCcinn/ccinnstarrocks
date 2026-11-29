@@ -42,6 +42,12 @@ public struct SQLLexer: Sendable {
         self.dollarQuotedBlocks = dollarQuotedBlocks
     }
 
+    /// A lexer over units already at hand.
+    init(units: [UInt16]) {
+        self.units = units
+        dollarQuotedBlocks = false
+    }
+
     public static func tokenize(_ text: String) -> [SQLToken] {
         SQLLexer(text).tokens()
     }
@@ -69,7 +75,18 @@ public struct SQLLexer: Sendable {
     public func tokens() -> [SQLToken] {
         var tokens: [SQLToken] = []
         tokens.reserveCapacity(units.count / 4)
-        var index = 0
+        scan(from: 0, into: &tokens) { _ in true }
+        return tokens
+    }
+
+    /// The last tokens the meaning of the next one can depend on: `t.5` is a name and its member, `).5` ends with a number.
+    static let contextLength = 1
+
+    /// Appends the tokens from `start` on to `tokens`, up to and including the first that `goesOn` refuses. `start` is 0 or
+    /// where a token of the text ends; `tokens` then ends with that token.
+    @inline(__always)
+    func scan(from start: Int, into tokens: inout [SQLToken], while goesOn: (SQLToken) -> Bool) {
+        var index = start
         let count = units.count
         while index < count {
             let unit = units[index]
@@ -83,9 +100,7 @@ public struct SQLLexer: Sendable {
                 index = endOfLine(from: index)
                 tokens.append(SQLToken(kind: .comment, range: start..<index))
             case 0x2F where peek(index + 1) == 0x2A: // /*
-                index += 2
-                while index < count, !(units[index] == 0x2A && peek(index + 1) == 0x2F) { index += 1 }
-                index = min(count, index + 2)
+                index = endOfBlockComment(from: index)
                 tokens.append(SQLToken(kind: .comment, range: start..<index))
             case 0x27, 0x22: // ' or "
                 index = endOfQuoted(from: index, quote: unit, backslashEscapes: true)
@@ -130,8 +145,8 @@ public struct SQLLexer: Sendable {
                     tokens.append(SQLToken(kind: .operator, range: start..<index))
                 }
             }
+            if let last = tokens.last, !goesOn(last) { return }
         }
-        return tokens
     }
 
     // MARK: Scanners
@@ -144,13 +159,19 @@ public struct SQLLexer: Sendable {
         return last.kind == .identifier || last.kind == .quotedIdentifier
     }
 
-    private func endOfLine(from index: Int) -> Int {
+    func endOfLine(from index: Int) -> Int {
         var index = index
         while index < units.count, units[index] != 0x0A, units[index] != 0x0D { index += 1 }
         return index
     }
 
-    private func endOfQuoted(from index: Int, quote: UInt16, backslashEscapes: Bool) -> Int {
+    func endOfBlockComment(from index: Int) -> Int {
+        var index = index + 2
+        while index < units.count, !(units[index] == 0x2A && peek(index + 1) == 0x2F) { index += 1 }
+        return min(units.count, index + 2)
+    }
+
+    func endOfQuoted(from index: Int, quote: UInt16, backslashEscapes: Bool) -> Int {
         scanQuoted(from: index, quote: quote, backslashEscapes: backslashEscapes).end
     }
 
