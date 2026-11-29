@@ -26,14 +26,16 @@ struct SQLCompletionSourceTests {
         return harness
     }
 
-    private func source(_ harness: CompletionSchemaHarness, _ database: String? = "shop") -> SQLCompletionSource {
-        SQLCompletionSource(schema: harness.store, catalog: SQLText.defaultCatalog, database: database)
+    private static let shop = SQLCompletionSource.Session(catalog: SQLText.defaultCatalog, database: "shop")
+
+    private func source(_ harness: CompletionSchemaHarness) -> SQLCompletionSource {
+        SQLCompletionSource(schema: harness.store)
     }
 
     private func ask(_ text: String, _ harness: CompletionSchemaHarness, _ deliveries: Deliveries, options: CompletionOptions = CompletionOptions())
         -> Task<Void, Never>? {
         let request = CompletionRequest(text: text, cursor: text.utf16.count)
-        return source(harness).complete(request, options: options) { deliveries.results.append($0) }
+        return source(harness).complete(request, in: { Self.shop }, options: options) { deliveries.results.append($0) }
     }
 
     @Test func aShortRequestIsAnsweredBeforeItReturns() {
@@ -92,6 +94,90 @@ struct SQLCompletionSourceTests {
         #expect(deliveries.results.count == 1)
     }
 
+    /// The tab's database, which a USE changes while a request is in flight.
+    private final class Tab {
+        var catalog = SQLText.defaultCatalog
+        var database = "shop"
+        var session: SQLCompletionSource.Session { SQLCompletionSource.Session(catalog: catalog, database: database) }
+    }
+
+    private func movingHarness() async -> CompletionSchemaHarness {
+        await server.set("orders", [column("id"), column("only_in_crm", 2)], in: "crm")
+        let harness = harness()
+        harness.list(["orders"], in: "crm")
+        harness.publish("crm")
+        return harness
+    }
+
+    @Test func aUseThatEndsMeanwhileIsFollowed() async throws {
+        let harness = await movingHarness()
+        await server.hold()
+        let tab = Tab()
+        let deliveries = Deliveries()
+        let text = "SELECT * FROM orders o WHERE o."
+        let request = CompletionRequest(text: text, cursor: text.utf16.count)
+        let task = try #require(SQLCompletionSource(schema: harness.store).complete(request, in: { tab.session }, options: CompletionOptions()) {
+            deliveries.results.append($0)
+        })
+        #expect(await harness.eventually { await !server.heldQueries.isEmpty })
+        tab.database = "crm"
+        let before = deliveries.results.count
+        await server.stopHolding()
+        await server.release()
+        await task.value
+        let later = deliveries.labels.dropFirst(before)
+        #expect(later.last?.contains("only_in_crm") == true, "what the new database has")
+        #expect(!later.contains { $0.contains("total") }, "nothing of the old one any more")
+    }
+
+    @Test func aUseThatEndsWhileALongRequestIsAnswered() async {
+        let harness = await movingHarness()
+        await harness.store.load(columns: [key("orders")], databases: []).value
+        await harness.store.load(columns: [key("orders", in: "crm")], databases: []).value
+        let tab = Tab()
+        let deliveries = Deliveries()
+        let text = "SELECT '" + String(repeating: "a", count: SQLCompletionSource.synchronousLimit) + "' FROM orders o WHERE o."
+        let request = CompletionRequest(text: text, cursor: text.utf16.count)
+        let task = SQLCompletionSource(schema: harness.store).complete(request, in: { tab.session }, options: CompletionOptions()) {
+            deliveries.results.append($0)
+        }
+        tab.database = "crm"
+        await task?.value
+        #expect(deliveries.results.count == 1)
+        #expect(deliveries.labels.last?.contains("only_in_crm") == true)
+    }
+
+    @Test func aDatabaseThatKeepsChangingEndsTheRequest() async {
+        let harness = await movingHarness()
+        let deliveries = Deliveries()
+        var asked = 0
+        let text = "SELECT * FROM nowhere n WHERE n."
+        let task = SQLCompletionSource(schema: harness.store).complete(CompletionRequest(text: text, cursor: text.utf16.count), in: {
+            asked += 1
+            return SQLCompletionSource.Session(catalog: SQLText.defaultCatalog, database: asked.isMultiple(of: 2) ? "crm" : "shop")
+        }, options: CompletionOptions()) { deliveries.results.append($0) }
+        await task?.value
+        #expect(deliveries.results.count <= 4)
+    }
+
+    @Test func aChangeOfCatalogMeanwhileIsFollowed() async throws {
+        let harness = harness()
+        await server.hold()
+        let tab = Tab()
+        let deliveries = Deliveries()
+        let text = "SELECT * FROM orders o WHERE o."
+        let request = CompletionRequest(text: text, cursor: text.utf16.count)
+        let task = try #require(source(harness).complete(request, in: { tab.session }, options: CompletionOptions()) { deliveries.results.append($0) })
+        #expect(await harness.eventually { await !server.heldQueries.isEmpty })
+        tab.catalog = "lake"
+        let before = deliveries.results.count
+        await server.stopHolding()
+        await server.release()
+        await task.value
+        #expect(deliveries.results.count > before)
+        #expect(!deliveries.labels.dropFirst(before).contains { $0.contains("total") }, "shop of the other catalog is another database")
+    }
+
     @Test func aCancelledLongRequestDeliversNothing() async {
         let harness = harness()
         let deliveries = Deliveries()
@@ -126,11 +212,11 @@ struct SQLCompletionSourceTests {
     @Test func anAcceptedTableIsPrefetched() async {
         let harness = harness()
         let source = source(harness)
-        source.accepted(CompletionItem(kind: .table, label: "orders", insertText: "`orders` o", detail: nil))
+        source.accepted(CompletionItem(kind: .table, label: "orders", insertText: "`orders` o", detail: nil), in: Self.shop)
         #expect(await harness.eventually { harness.columns("shop", "orders") != nil })
-        source.accepted(CompletionItem(kind: .column, label: "customers", insertText: "customers", detail: nil))
-        source.accepted(CompletionItem(kind: .table, label: "nowhere", insertText: "nowhere", detail: nil))
-        self.source(harness, nil).accepted(CompletionItem(kind: .table, label: "orders", insertText: "", detail: nil))
+        source.accepted(CompletionItem(kind: .column, label: "customers", insertText: "customers", detail: nil), in: Self.shop)
+        source.accepted(CompletionItem(kind: .table, label: "nowhere", insertText: "nowhere", detail: nil), in: Self.shop)
+        source.accepted(CompletionItem(kind: .table, label: "orders", insertText: "", detail: nil), in: SQLCompletionSource.Session(catalog: SQLText.defaultCatalog, database: nil))
         await harness.settle()
         #expect(await server.columnQueries.map(\.tables) == [["orders"]])
     }

@@ -24,6 +24,7 @@ actor CompletionSchemaServer {
     private(set) var columnQueriesInFlight = 0
     private(set) var mostColumnQueriesInFlight = 0
     private var columnError: (any Error)?
+    private var refused: (@Sendable (ColumnQuery) -> Bool)?
     /// A cancelled query's answer arrives all the same: it was already on its way.
     private var answersCancelledQueries = false
     private var holds: (@Sendable (ColumnQuery) -> Bool)?
@@ -47,6 +48,8 @@ actor CompletionSchemaServer {
     func set(_ table: String, _ columns: [ColumnInfo]?, in database: String) { tables[database, default: [:]][table] = columns }
     func setKnown(_ known: KnownRelationships) { self.known = known }
     func refuseColumns(_ error: (any Error)?) { columnError = error }
+    /// Refuses the column queries that match, whatever else it answers.
+    func refuseColumns(of matching: @escaping @Sendable (ColumnQuery) -> Bool) { refused = matching }
     /// Column queries that match wait for `release`.
     func hold(_ matching: @escaping @Sendable (ColumnQuery) -> Bool = { _ in true }) { holds = matching }
     func stopHolding() { holds = nil }
@@ -76,7 +79,7 @@ actor CompletionSchemaServer {
         let known = tables[database.description] ?? [:]
         var answer: [String: [ColumnInfo]] = [:]
         for table in wanted ?? Array(known.keys) { answer[table] = known[table] }
-        let error = columnError
+        let error: (any Error)? = refused?(query) == true ? StarRocksError(.server, "View definition is invalid", code: 1064) : columnError
         if holds?(query) == true { await waitAtGate(query) }
         if Task.isCancelled, !answersCancelledQueries { throw StarRocksError.cancelled() }
         if let error { throw error }

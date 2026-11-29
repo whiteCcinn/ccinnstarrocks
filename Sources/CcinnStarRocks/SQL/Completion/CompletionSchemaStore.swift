@@ -524,19 +524,27 @@ final class CompletionSchemaStore {
         }
     }
 
-    /// Columns older than `SchemaCachePolicy.maxAge`. After a failure what is cached stays, and none of it is asked for
-    /// again within a minute.
+    /// Columns older than `SchemaCachePolicy.maxAge`, database by database. What could not be read again stays cached, and
+    /// is not asked for again within a minute.
     private func reloadOldColumns(piece: UInt64) async {
-        let old = columns.stale(now: now())
-        let epoch = columns.epoch
-        do {
-            for stale in staleByDatabase() {
+        for stale in staleByDatabase() {
+            let epoch = columns.epoch
+            do {
                 try await load(await reloadSteps(of: stale.keys, in: stale.database), of: stale.database, piece: piece)
+                guard background.isCurrent(piece) else { return }
+                recordOldColumns(stale.keys, startedAt: epoch)
+            } catch {
+                guard !isStopped, !error.isCancellation else { return }
+                recordOldColumns(stale.keys, startedAt: epoch)
+                if !error.isServerRefusal { return }
             }
-        } catch {
-            guard !isStopped, !error.isCancellation else { return }
-            columns.recordFailure(Array(columns.stale(now: now()).intersection(old)), startedAt: epoch, now: now())
         }
+    }
+
+    /// Those of `keys` that are still old could not be read.
+    private func recordOldColumns(_ keys: Set<TableKey>, startedAt epoch: UInt64) {
+        guard !isStopped else { return }
+        columns.recordFailure(columns.stale(now: now()).intersection(keys), startedAt: epoch, now: now())
     }
 
     private func preloadSteps(of list: LoadedList) async -> [ColumnPreloadPlan.Step] {
@@ -565,14 +573,28 @@ final class CompletionSchemaStore {
         return result.sorted { $0.database < $1.database }
     }
 
+    /// A step the server refuses (one table it cannot describe) is skipped; two in a row, or nothing but refusals, mean
+    /// that it refuses the question.
     private func load(_ steps: [ColumnPreloadPlan.Step], of database: ServerDatabase, piece: UInt64) async throws {
+        var refusals = 0
+        var refusal: (any Error)?
+        var answers = 0
         for step in steps {
             guard await mayContinue(piece) else { return }
-            switch step {
-            case let .tables(names): try await loadTables(names, of: database)
-            case .wholeDatabase: try await loadWhole(database)
+            do {
+                switch step {
+                case let .tables(names): try await loadTables(names, of: database)
+                case .wholeDatabase: try await loadWhole(database)
+                }
+                answers += 1
+                refusals = 0
+            } catch where error.isServerRefusal {
+                refusals += 1
+                refusal = error
+                if refusals == 2 { throw error }
             }
         }
+        if answers == 0, let refusal { throw refusal }
     }
 
     /// Before each background query: requests' queries go first. `false` once this piece of work is over.

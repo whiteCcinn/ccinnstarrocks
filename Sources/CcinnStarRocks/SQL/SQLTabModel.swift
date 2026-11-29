@@ -545,18 +545,18 @@ final class SQLTabModel {
         let preferences = CompletionPreferences.current
         guard request.invocation > 0 || preferences.suggestsWhileTyping else { return nil }
         let options = preferences.options(dollarQuotedBlocks: readsDollarQuotedBlocks, usage: workspace.completionUsage.usage)
-        return completionSource.complete(request, options: options, deliver: deliver)
+        let session = completionSession
+        return completionSource.complete(request, in: { [weak self] in self?.completionSession ?? session }, options: options, deliver: deliver)
     }
 
     /// The editor inserted `item` from a completion list.
     func completionAccepted(_ item: CompletionItem) {
         workspace.completionUsage.accepted(item)
-        completionSource.accepted(item)
+        completionSource.accepted(item, in: completionSession)
     }
 
-    private var completionSource: SQLCompletionSource {
-        SQLCompletionSource(schema: workspace.completionSchema, catalog: catalog, database: database)
-    }
+    private var completionSource: SQLCompletionSource { SQLCompletionSource(schema: workspace.completionSchema) }
+    private var completionSession: SQLCompletionSource.Session { SQLCompletionSource.Session(catalog: catalog, database: database) }
 
     // MARK: Export
 
