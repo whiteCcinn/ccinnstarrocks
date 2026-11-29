@@ -2,9 +2,17 @@ import Foundation
 
 /// How completed keywords go in.
 enum KeywordItems {
+    /// Where a keyword stands, as far as what follows it depends on that.
+    enum Place: Sendable {
+        case statementStart
+        /// A value may stand here (`DEFAULT`).
+        case operand
+        case other
+    }
+
     /// Phrases that end with these lead straight to a name: its list shows at once.
     private static let continuingWords: Set<String> = words("""
-    AND BY CATALOG COLUMN DESC DESCRIBE EXPLAIN FROM HAVING INTO JOIN ON OR OVERWRITE QUALIFY SELECT SET TABLE UPDATE USE USING VIEW WHERE
+    AND BY CATALOG COLUMN DESCRIBE EXPLAIN FROM HAVING INTO JOIN ON OR OVERWRITE QUALIFY SELECT SET TABLE UPDATE USE USING VIEW WHERE
     """)
     /// … unless they are these, after which nothing has to come.
     private static let closedPhrases: Set<String> = phrases("""
@@ -20,14 +28,14 @@ enum KeywordItems {
     ASC DESC CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER END FALSE LOCALTIME LOCALTIMESTAMP MAXVALUE NULL TRUE
     """)
 
-    /// `phrase` as a suggestion, the `rank`th likeliest of its position. `isOperand`: it stands where a value may
-    /// (`DEFAULT`), so nothing needs to follow. `startsStatement`: `DESC` is no sort direction.
-    static func item(_ phrase: String, relevance: Int, isOperand: Bool, startsStatement: Bool = false) -> CompletionItem {
+    static func item(_ phrase: String, relevance: Int, place: Place) -> CompletionItem {
         let last = phrase.split(separator: " ").last.map(String.init) ?? phrase
-        let isClosing: Bool = closingWords.contains(last) && !startsStatement
-        let isClosed: Bool = closedPhrases.contains(phrase) || isClosing || (isOperand && phrase == "DEFAULT")
+        // Leading a statement DESC is DESCRIBE; after a sort key it ends it.
+        let describes: Bool = place == .statementStart && phrase == "DESC"
+        let isClosing: Bool = closedPhrases.contains(phrase) || closingWords.contains(last) || (place == .operand && phrase == "DEFAULT")
+        let isClosed: Bool = isClosing && !describes
         return CompletionItem(kind: .keyword, label: phrase, insertText: phrase, detail: nil, relevance: relevance,
-                              continues: !isClosed && continuingWords.contains(last), trailingSpace: !isClosed)
+                              continues: !isClosed && (describes || continuingWords.contains(last)), trailingSpace: !isClosed)
     }
 
     private static func words(_ text: String) -> Set<String> { Set(text.split(whereSeparator: \.isWhitespace).map(String.init)) }
