@@ -35,6 +35,9 @@ public enum SQLTableReferences {
         "LATERAL", "WINDOW", "SEMI", "ANTI", "OUTER", "INNER", "PARTITION", "TABLET", "LIMIT", "WHERE", "ON", "USING",
     ])
 
+    /// `FROM` inside these calls is part of the call (`EXTRACT(YEAR FROM d)`, `TRIM(x FROM s)`), not a table list.
+    static let callsWithFrom: Set<String> = ["EXTRACT", "TRIM", "SUBSTRING", "SUBSTR", "POSITION", "OVERLAY"]
+
     /// Every table, derived table and CTE referenced anywhere in the statement, with aliases.
     public static func references(tokens: [SQLToken], lexer: SQLLexer) -> [SQLTableReference] {
         let words = keywords(tokens, lexer)
@@ -79,16 +82,26 @@ public enum SQLTableReferences {
         tokens.map { (token: SQLToken) -> String in token.kind == .keyword ? lexer.text(of: token).uppercased() : "" }
     }
 
-    /// `WITH name AS ( … ), name AS ( … )` at the start of the statement → output columns per CTE (lower-cased names).
+    /// The tables the statement's leading `WITH` defines, in order, as written.
+    static func commonTableNames(tokens: [SQLToken], lexer: SQLLexer) -> [String] {
+        commonTables(tokens: tokens, words: keywords(tokens, lexer), lexer: lexer).map(\.name)
+    }
+
+    /// Output columns per CTE (lower-cased names).
     private static func cteColumns(tokens: [SQLToken], words: [String], lexer: SQLLexer) -> [String: [String]] {
-        var ctes: [String: [String]] = [:]
+        Dictionary(commonTables(tokens: tokens, words: words, lexer: lexer).map { ($0.name.lowercased(), $0.columns) }, uniquingKeysWith: { $1 })
+    }
+
+    /// `WITH name AS ( … ), name AS ( … )` at the start of the statement: names and output columns, in order.
+    private static func commonTables(tokens: [SQLToken], words: [String], lexer: SQLLexer) -> [(name: String, columns: [String])] {
+        var ctes: [(name: String, columns: [String])] = []
         guard words.first == "WITH" else { return ctes }
         var index = 1
         if index < words.count, words[index] == "RECURSIVE" { index += 1 }
         while index + 2 < tokens.count, isName(tokens[index]), words[index + 1] == "AS", lexer.text(of: tokens[index + 2]) == "(" {
             let name = lexer.identifierValue(of: tokens[index])
             let close = matchingParen(tokens: tokens, open: index + 2, lexer: lexer)
-            ctes[name.lowercased()] = derivedColumns(tokens: Array(tokens[(index + 3)..<close]), lexer: lexer)
+            ctes.append((name, derivedColumns(tokens: Array(tokens[(index + 3)..<close]), lexer: lexer)))
             index = close + 1
             if index < tokens.count, lexer.text(of: tokens[index]) == "," { index += 1 } else { break }
         }
@@ -100,6 +113,7 @@ public enum SQLTableReferences {
     private static func collect(tokens: [SQLToken], words: [String], range: Range<Int>, lexer: SQLLexer, descend: Bool,
                                 ctes: [String: [String]]) -> [SQLTableReference] {
         var result: [SQLTableReference] = []
+        let calls = descend ? enclosingCalls(tokens: tokens, lexer: lexer) : []
         var index = range.lowerBound
         let end = range.upperBound
         while index < end {
@@ -109,6 +123,7 @@ public enum SQLTableReferences {
                 continue
             }
             let startsReference = ["FROM", "JOIN", "UPDATE", "INTO", "TABLE"].contains(word)
+                && !(word == "FROM" && descend && calls[index].map(callsWithFrom.contains) == true)
             index += 1
             guard startsReference else { continue }
             var parsingList = true
@@ -144,6 +159,20 @@ public enum SQLTableReferences {
                     index += 1
                     parsingList = true
                 }
+            }
+        }
+        return result
+    }
+
+    /// For every token, the call it is an argument of (`EXTRACT` for `FROM` in `EXTRACT(YEAR FROM d)`), if any.
+    private static func enclosingCalls(tokens: [SQLToken], lexer: SQLLexer) -> [String?] {
+        var result = [String?](repeating: nil, count: tokens.count)
+        var open: [String?] = []
+        for index in tokens.indices {
+            if isPunctuation(tokens[index], ")", lexer) { _ = open.popLast() }
+            result[index] = open.last ?? nil
+            if isPunctuation(tokens[index], "(", lexer) {
+                open.append(index > 0 && isName(tokens[index - 1]) ? lexer.text(of: tokens[index - 1]).uppercased() : nil)
             }
         }
         return result

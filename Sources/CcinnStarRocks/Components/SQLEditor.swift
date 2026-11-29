@@ -2,8 +2,6 @@ import AppKit
 import CcinnStarRocksKit
 import SwiftUI
 
-typealias CompletionProvider = @MainActor (_ text: String, _ cursor: Int) async -> CompletionResult
-
 /// Lets a model read the editor's own text and change it the way typing does: one undoable edit that the editor's
 /// edit tracking (and so the diagnostics) sees.
 @MainActor
@@ -117,7 +115,7 @@ struct SQLEditor: NSViewRepresentable {
     // MARK: Coordinator
 
     @MainActor
-    final class Coordinator: NSObject, NSTextViewDelegate, NSTextStorageDelegate {
+    final class Coordinator: NSObject, NSTextViewDelegate, NSTextStorageDelegate, SQLCompletionHost {
         var parent: SQLEditor
         weak var textView: SQLTextView?
         weak var ruler: LineNumberRulerView?
@@ -136,17 +134,12 @@ struct SQLEditor: NSViewRepresentable {
         private var pendingEdits: [SQLTextEdit] = []
         private var statements: [SQLStatement] = []
         private var highlightedStatement: NSRange?
-        private var lastInserted = ""
-        private var completionTask: Task<Void, Never>?
-        private let completionModel = CompletionListModel()
-        private var completionPanel: CompletionPanel?
-        private var activeCompletion: CompletionResult?
+        private lazy var completion = SQLCompletionController(host: self)
         private var observers: [any NSObjectProtocol] = []
 
         init(_ parent: SQLEditor) {
             self.parent = parent
             super.init()
-            completionModel.onAccept = { [weak self] item in self?.accept(item) }
         }
 
         static func baseAttributes(fontSize: CGFloat) -> [NSAttributedString.Key: Any] {
@@ -208,6 +201,7 @@ struct SQLEditor: NSViewRepresentable {
             }
             let text = editor.text
             if textView.string != text {
+                hideCompletions()
                 isApplyingBinding = true
                 textView.string = text
                 isApplyingBinding = false
@@ -246,11 +240,11 @@ struct SQLEditor: NSViewRepresentable {
             parent.onEdit?(edits)
             parent.text = textView.string
             textChanged()
-            scheduleCompletion(force: false)
+            completion.didEdit(edits)
         }
 
         func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange, replacementString: String?) -> Bool {
-            lastInserted = replacementString ?? ""
+            completion.lastInserted = replacementString ?? ""
             return true
         }
 
@@ -261,9 +255,8 @@ struct SQLEditor: NSViewRepresentable {
             if parent.selection != range { parent.selection = range }
             isTrackingSelection = false
             updateStatementHighlight()
-            if let active = activeCompletion, range.length > 0 || range.location < active.replacementRange.lowerBound {
-                hideCompletions()
-            }
+            // Typing moves the cursor too; that edit is followed in `completion.didEdit`. Any other move ends the completion.
+            if pendingEdits.isEmpty { completion.selectionDidChange(to: range) }
         }
 
         /// Lexed tokens of the current text (UTF-16 ranges, sorted).
@@ -383,33 +376,7 @@ struct SQLEditor: NSViewRepresentable {
         // MARK: Key handling
 
         func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-            if completionPanel?.isVisible == true {
-                switch selector {
-                case #selector(NSResponder.moveDown(_:)):
-                    completionModel.move(1)
-                    return true
-                case #selector(NSResponder.moveUp(_:)):
-                    completionModel.move(-1)
-                    return true
-                case #selector(NSResponder.pageDown(_:)), #selector(NSResponder.scrollPageDown(_:)):
-                    completionModel.move(8)
-                    return true
-                case #selector(NSResponder.pageUp(_:)), #selector(NSResponder.scrollPageUp(_:)):
-                    completionModel.move(-8)
-                    return true
-                case #selector(NSResponder.insertNewline(_:)), #selector(NSResponder.insertTab(_:)):
-                    if let item = completionModel.selectedItem { accept(item) }
-                    return true
-                case #selector(NSResponder.cancelOperation(_:)):
-                    hideCompletions()
-                    return true
-                case #selector(NSResponder.moveLeft(_:)), #selector(NSResponder.moveRight(_:)):
-                    hideCompletions()
-                    return false
-                default:
-                    break
-                }
-            }
+            if completion.handleCommand(selector) { return true }
             if selector == #selector(NSResponder.insertTab(_:)) {
                 textView.insertText("    ", replacementRange: textView.selectedRange())
                 return true
@@ -419,90 +386,25 @@ struct SQLEditor: NSViewRepresentable {
 
         // MARK: Completion
 
-        func forceCompletion() { scheduleCompletion(force: true) }
+        var completionTextView: SQLTextView? { textView }
+        var completionProvider: CompletionProvider? { parent.completionProvider }
+        var acceptsCompletion: Bool { parent.isEditable }
+
+        func completionStatementRange(at cursor: Int) -> Range<Int>? {
+            guard let length = textView?.textStorage?.length else { return nil }
+            let start = min(statements.last { $0.range.lowerBound <= cursor }?.range.lowerBound ?? 0, cursor)
+            let end = max(statements.first { $0.range.lowerBound > cursor }?.range.lowerBound ?? length, cursor)
+            return start <= end ? start..<end : nil
+        }
 
         /// The items the popup lists; `nil` while it is hidden.
-        var visibleCompletions: [CompletionItem]? { completionPanel?.isVisible == true ? completionModel.items : nil }
+        var visibleCompletions: [CompletionItem]? { completion.visibleItems }
 
-        private func scheduleCompletion(force: Bool) {
-            completionTask?.cancel()
-            guard let provider = parent.completionProvider, let textView, parent.isEditable else { return }
-            let selection = textView.selectedRange()
-            guard selection.length == 0 else { return hideCompletions() }
-            if !force {
-                let typed = lastInserted
-                let isWordInput = typed.count == 1 && typed.unicodeScalars.allSatisfy {
-                    CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "." || $0 == "`" || $0 == "$"
-                }
-                // A space may open the object list (`FROM ` → tables). Return and Tab never do: Return is pressed
-                // twice for a blank line, and the second press would take the list's first item.
-                let isSpace = typed == " "
-                guard isWordInput || isSpace else { return hideCompletions() }
-                // The space ended the word being completed: its list must not stay up, or be accepted, while the next
-                // one is computed.
-                if isSpace { hideCompletions() }
-            }
-            let text = textView.string
-            let cursor = selection.location
-            let afterDot = lastInserted == "."
-            completionTask = Task { [weak self] in
-                if !force { try? await Task.sleep(for: .milliseconds(70)) }
-                guard !Task.isCancelled else { return }
-                let result = await provider(text, cursor)
-                guard let self, !Task.isCancelled, let textView = self.textView,
-                      textView.string == text, textView.selectedRange().location == cursor else { return }
-                let exactOnly = result.items.count == 1 && result.items[0].label.caseInsensitiveCompare(result.prefix) == .orderedSame
-                let opensWithoutPrefix = force || afterDot || result.expectsObjectName
-                if result.items.isEmpty || exactOnly || (result.prefix.isEmpty && !opensWithoutPrefix) {
-                    self.hideCompletions()
-                } else {
-                    self.showCompletions(result)
-                }
-            }
-        }
+        func didInsertPair(_ opener: String) { completion.didInsertPair(opener) }
 
-        private func showCompletions(_ result: CompletionResult) {
-            guard let textView, let window = textView.window else { return }
-            activeCompletion = result
-            completionModel.update(items: result.items, prefix: result.prefix)
-            let panel = completionPanel ?? CompletionPanel(model: completionModel)
-            completionPanel = panel
-            let anchor = textView.firstRect(forCharacterRange: NSRange(location: result.replacementRange.lowerBound, length: 0), actualRange: nil)
-            let size = completionModel.preferredSize
-            var origin = NSPoint(x: anchor.minX - 28, y: anchor.minY - size.height - 3)
-            if let screen = window.screen?.visibleFrame {
-                if origin.y < screen.minY { origin.y = anchor.maxY + 3 }
-                origin.x = min(max(screen.minX, origin.x), screen.maxX - size.width)
-            }
-            panel.setFrame(NSRect(origin: origin, size: size), display: true)
-            if panel.parent == nil { window.addChildWindow(panel, ordered: .above) }
-            panel.orderFront(nil)
-        }
+        func forceCompletion() { completion.openExplicitly() }
 
-        func hideCompletions() {
-            completionTask?.cancel()
-            activeCompletion = nil
-            guard let panel = completionPanel, panel.isVisible else { return }
-            panel.parent?.removeChildWindow(panel)
-            panel.orderOut(nil)
-        }
-
-        private func accept(_ item: CompletionItem) {
-            guard let textView, let active = activeCompletion else { return }
-            let cursor = textView.selectedRange().location
-            let start = min(active.replacementRange.lowerBound, cursor)
-            let range = NSRange(location: start, length: cursor - start)
-            hideCompletions()
-            if item.kind == .function {
-                let name = item.insertText.hasSuffix("(") ? String(item.insertText.dropLast()) : item.insertText
-                textView.insertText(name + "()", replacementRange: range)
-                let caret = textView.selectedRange().location
-                textView.setSelectedRange(NSRange(location: max(0, caret - 1), length: 0))
-            } else {
-                textView.insertText(item.insertText, replacementRange: range)
-            }
-            lastInserted = ""
-        }
+        func hideCompletions() { completion.hide() }
     }
 }
 
@@ -562,6 +464,9 @@ final class SQLTextView: NSTextView {
                                        options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: attributes)
         }
     }
+
+    /// While the editor inserts an opener with its closer, before it puts the caret between them.
+    private(set) var isInsertingPair = false
 
     private static let pairs: [String: String] = ["(": ")", "'": "'", "\"": "\"", "`": "`"]
     private static let closers: Set<String> = [")", "'", "\"", "`"]
@@ -626,8 +531,11 @@ final class SQLTextView: NSTextView {
             return
         }
         if let closer = Self.pairs[typed], selection.length == 0, shouldPair(typed, next: next, text: text, at: selection.location) {
+            isInsertingPair = true
             super.insertText(typed + closer, replacementRange: replacementRange)
+            isInsertingPair = false
             setSelectedRange(NSRange(location: selection.location + 1, length: 0))
+            coordinator?.didInsertPair(typed)
             return
         }
         super.insertText(insertString, replacementRange: replacementRange)
@@ -772,160 +680,6 @@ final class LineNumberRulerView: NSRulerView {
             let size = label.size(withAttributes: lineAttributes)
             label.draw(at: NSPoint(x: ruleThickness - size.width - 8, y: y + (lineRect.height - size.height) / 2), withAttributes: lineAttributes)
             line += 1
-        }
-    }
-}
-
-// MARK: - Completion popup
-
-@MainActor
-@Observable
-final class CompletionListModel {
-    var items: [CompletionItem] = []
-    var prefix = ""
-    var selectedIndex = 0
-    var onAccept: (CompletionItem) -> Void = { _ in }
-
-    static let rowHeight: CGFloat = 24
-    static let visibleRows = 9
-
-    func update(items: [CompletionItem], prefix: String) {
-        self.items = items
-        self.prefix = prefix
-        selectedIndex = 0
-    }
-
-    var selectedItem: CompletionItem? { items.indices.contains(selectedIndex) ? items[selectedIndex] : nil }
-
-    func move(_ delta: Int) {
-        guard !items.isEmpty else { return }
-        selectedIndex = min(max(0, selectedIndex + delta), items.count - 1)
-    }
-
-    var preferredSize: NSSize {
-        let rows = CGFloat(min(items.count, Self.visibleRows))
-        let footer: CGFloat = selectedItem?.kind == .function ? 26 : 0
-        return NSSize(width: 460, height: rows * Self.rowHeight + 10 + footer)
-    }
-}
-
-final class CompletionPanel: NSPanel {
-    init(model: CompletionListModel) {
-        super.init(contentRect: NSRect(x: 0, y: 0, width: 460, height: 200), styleMask: [.borderless, .nonactivatingPanel],
-                   backing: .buffered, defer: true)
-        isFloatingPanel = true
-        level = .popUpMenu
-        hasShadow = true
-        backgroundColor = .clear
-        isOpaque = false
-        hidesOnDeactivate = true
-        becomesKeyOnlyIfNeeded = true
-        let host = NSHostingView(rootView: CompletionListView(model: model))
-        host.autoresizingMask = [.width, .height]
-        contentView = host
-    }
-
-    override var canBecomeKey: Bool { false }
-    override var canBecomeMain: Bool { false }
-}
-
-private struct CompletionListView: View {
-    @Bindable var model: CompletionListModel
-
-    var body: some View {
-        VStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        // Rows keep the identity of their item. Keyed by position (`.id(index)`), row 0 stayed "the
-                        // same view" across results and kept drawing the first list ever shown.
-                        ForEach(Array(model.items.enumerated()), id: \.element.id) { index, item in
-                            CompletionRow(item: item, prefix: model.prefix, isSelected: index == model.selectedIndex)
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    model.selectedIndex = index
-                                    model.onAccept(item)
-                                }
-                        }
-                    }
-                    .padding(5)
-                }
-                .scrollIndicators(.never)
-                .onChange(of: model.selectedIndex) { _, _ in
-                    if let item = model.selectedItem { proxy.scrollTo(item.id) }
-                }
-            }
-            if let item = model.selectedItem, item.kind == .function, let detail = item.detail {
-                Divider()
-                Text(detail)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .padding(.horizontal, 10)
-                    .frame(maxWidth: .infinity, minHeight: 25, alignment: .leading)
-            }
-        }
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator.opacity(0.7), lineWidth: 0.5))
-    }
-}
-
-private struct CompletionRow: View {
-    let item: CompletionItem
-    let prefix: String
-    let isSelected: Bool
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(isSelected ? .white : color)
-                .frame(width: 18)
-            Text(item.label)
-                .font(.system(size: 12.5, weight: item.kind == .keyword ? .semibold : .regular, design: .monospaced))
-                .foregroundStyle(isSelected ? .white : .primary)
-                .lineLimit(1)
-            Spacer(minLength: 8)
-            if let detail = item.detail, item.kind != .function {
-                Text(detail)
-                    .font(.system(size: 11))
-                    .foregroundStyle(isSelected ? .white.opacity(0.85) : .secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-        }
-        .padding(.horizontal, 7)
-        .frame(height: CompletionListModel.rowHeight)
-        .background(isSelected ? Theme.accent : .clear, in: RoundedRectangle(cornerRadius: 5))
-    }
-
-    private var icon: String {
-        switch item.kind {
-        case .column: "c.square"
-        case .alias: "at"
-        case .table: "tablecells"
-        case .view: "eye"
-        case .materializedView: "square.stack.3d.up.fill"
-        case .externalTable: "externaldrive.connected.to.line.below"
-        case .database: "cylinder"
-        case .catalog: "books.vertical"
-        case .function: "function"
-        case .keyword: "textformat"
-        }
-    }
-
-    private var color: Color {
-        switch item.kind {
-        case .column: Color(nsColor: .kindTable)
-        case .alias: .pink
-        case .table: Color(nsColor: .kindTable)
-        case .view: Color(nsColor: .kindView)
-        case .materializedView: Color(nsColor: .kindAsyncMV)
-        case .externalTable: Color(nsColor: .kindExternal)
-        case .database: .teal
-        case .catalog: .brown
-        case .function: Color(nsColor: .syntaxFunction)
-        case .keyword: Color(nsColor: .syntaxKeyword)
         }
     }
 }

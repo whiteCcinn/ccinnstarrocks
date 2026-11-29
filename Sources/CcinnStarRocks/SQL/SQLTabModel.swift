@@ -486,9 +486,11 @@ final class SQLTabModel {
         return (parsed, SQLDiagnostic(range: marked, scope: anchor, severity: .error, source: .server, message: parsed.summary, origin: origin))
     }
 
+    /// After DDL: reloads the object lists of every database the statement names and drops the cached columns of its
+    /// tables, so the sidebar and completion show the change.
     private func refreshSidebar(after sql: String) {
-        guard let database, catalog == workspace.selectedCatalog else { return }
-        if SessionContextChange.parse(sql) == nil { workspace.loadObjects(database: database, force: true) }
+        guard SessionContextChange.parse(sql) == nil else { return }
+        workspace.schemaDidChange(after: sql, catalog: catalog, currentDatabase: database)
     }
 
     /// Changes the session database (`USE`).
@@ -510,20 +512,31 @@ final class SQLTabModel {
 
     // MARK: Completion
 
-    func completions(text: String, cursor: Int) async -> CompletionResult {
-        let (database, catalog) = (self.database, self.catalog)
-        var result = await Self.complete(text: text, cursor: cursor, schema: workspace.completionSnapshot(currentDatabase: database, catalog: catalog))
-        if result.needsMoreSchema {
-            await workspace.ensureSchema(columns: result.missingColumns, databases: result.missingDatabases, catalog: catalog)
-            result = await Self.complete(text: text, cursor: cursor, schema: workspace.completionSnapshot(currentDatabase: database, catalog: catalog))
+    /// Delivers what the cached schema allows at once, then again once missing object lists and columns have loaded.
+    /// Schema older than `SchemaCachePolicy.maxAge` reloads in the background for the next request.
+    func completions(for request: CompletionRequest, deliver: @escaping @MainActor (CompletionResult) -> Void) -> Task<Void, Never>? {
+        Task {
+            let (database, catalog) = (self.database, self.catalog)
+            let options = CompletionOptions(dollarQuotedBlocks: readsDollarQuotedBlocks)
+            let version = workspace.completionSchemaVersion
+            let first = await Self.complete(request, options: options,
+                                            schema: workspace.completionSnapshot(currentDatabase: database, catalog: catalog))
+            guard !Task.isCancelled else { return }
+            deliver(first)
+            let current = database.map { DatabasePath(catalog: catalog, database: $0) }
+            workspace.refreshStaleSchema(databases: [current].compactMap { $0 } + first.missingDatabases)
+            guard first.needsMoreSchema else { return }
+            await workspace.ensureSchema(columns: first.missingColumns, databases: first.missingDatabases)
+            guard !Task.isCancelled, workspace.completionSchemaVersion != version else { return }
+            deliver(await Self.complete(request, options: options,
+                                        schema: workspace.completionSnapshot(currentDatabase: database, catalog: catalog)))
         }
-        return result
     }
 
     /// Runs the (pure) completion engine off the main actor.
-    private nonisolated static func complete(text: String, cursor: Int, schema: SchemaSnapshot) async -> CompletionResult {
+    private nonisolated static func complete(_ request: CompletionRequest, options: CompletionOptions, schema: SchemaSnapshot) async -> CompletionResult {
         await Task.detached(priority: .userInitiated) {
-            CompletionEngine.complete(text: text, cursor: cursor, schema: schema)
+            CompletionEngine.complete(request, schema: schema, options: options)
         }.value
     }
 

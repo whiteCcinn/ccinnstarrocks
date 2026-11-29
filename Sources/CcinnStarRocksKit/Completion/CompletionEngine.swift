@@ -1,51 +1,6 @@
 import Foundation
 import StarRocksKit
 
-public struct CompletionItem: Sendable, Hashable, Identifiable {
-    public enum Kind: Int, Sendable, Hashable {
-        case column, alias, table, view, materializedView, externalTable, database, catalog, function, keyword
-    }
-
-    public let kind: Kind
-    public let label: String
-    public let insertText: String
-    /// Secondary text: column type and table, function signature, object kind.
-    public let detail: String?
-
-    public var id: String { "\(kind.rawValue)\u{1F}\(label)\u{1F}\(detail ?? "")" }
-}
-
-public struct CompletionResult: Sendable {
-    /// UTF-16 range in the editor text that the chosen item replaces.
-    public let replacementRange: Range<Int>
-    public let prefix: String
-    public let items: [CompletionItem]
-    /// Tables referenced by the statement whose columns are not in the snapshot yet; the app loads
-    /// them and asks again.
-    public let missingColumns: [TableKey]
-    /// Databases whose object lists are needed but not loaded yet.
-    public let missingDatabases: [String]
-    /// The cursor is where a table or database name must follow (`FROM `, `JOIN `, `USE `, …), so the editor
-    /// may offer the list before anything is typed.
-    public let expectsObjectName: Bool
-
-    public init(replacementRange: Range<Int>, prefix: String, items: [CompletionItem], missingColumns: [TableKey] = [],
-                missingDatabases: [String] = [], expectsObjectName: Bool = false) {
-        self.replacementRange = replacementRange
-        self.prefix = prefix
-        self.items = items
-        self.missingColumns = missingColumns
-        self.missingDatabases = missingDatabases
-        self.expectsObjectName = expectsObjectName
-    }
-
-    public var needsMoreSchema: Bool { !missingColumns.isEmpty || !missingDatabases.isEmpty }
-
-    public static func empty(at cursor: Int) -> CompletionResult {
-        CompletionResult(replacementRange: cursor..<cursor, prefix: "", items: [])
-    }
-}
-
 /// Context-aware SQL completion (design D6). Pure and synchronous; callers run it off the main actor.
 public enum CompletionEngine {
     public static let defaultLimit = 200
@@ -56,23 +11,46 @@ public enum CompletionEngine {
         case tableName(materializedViewsOnly: Bool)
         case afterTableReference
         case database
+        /// After a statement-leading `EXPLAIN`/`DESC`/`DESCRIBE`: a table, or the statement to explain.
+        case explainTarget
         case expression
 
-        /// Only a table or database name can follow, so the list is worth offering before anything is typed.
+        /// Only a table, database or catalog name can follow, so the list is worth offering before anything is typed.
         var expectsObjectName: Bool {
             switch self {
-            case .tableName, .database: true
+            case .tableName, .database, .explainTarget: true
             case .statementStart, .showTarget, .afterTableReference, .expression: false
             }
         }
+    }
+
+    /// The name being completed: the token at the cursor, or an empty name at the cursor.
+    struct NameAtCursor {
+        var replacementRange: Range<Int>
+        var prefix: String
+        var isQuoted: Bool
+        /// A number (`2024`): a name only where a name must follow.
+        var isNumber: Bool
+    }
+
+    /// What the schema must still load for the list to be complete.
+    struct MissingSchema {
+        var columns: [TableKey] = []
+        var databases: [DatabasePath] = []
+        var catalogs: [String] = []
     }
 
     /// A table reference in scope: a base table (database + name) or a derived table/CTE with known columns.
     typealias ScopeTable = SQLTableReference
 
     public static func complete(text: String, cursor: Int, schema: SchemaSnapshot, limit: Int = defaultLimit) -> CompletionResult {
-        let lexer = SQLLexer(text)
-        let cursor = max(0, min(cursor, lexer.units.count))
+        complete(CompletionRequest(text: text, cursor: cursor), schema: schema, limit: limit)
+    }
+
+    public static func complete(_ request: CompletionRequest, schema: SchemaSnapshot, options: CompletionOptions = CompletionOptions(),
+                                limit: Int = defaultLimit) -> CompletionResult {
+        let lexer = SQLLexer(request.text, dollarQuotedBlocks: options.dollarQuotedBlocks)
+        let cursor = max(0, min(request.cursor, lexer.units.count))
         let allTokens = lexer.tokens()
 
         // Restrict to the statement around the cursor.
@@ -87,55 +65,71 @@ public enum CompletionEngine {
             return .empty(at: cursor)
         }
         if let ending = tokens.last(where: { $0.range.upperBound == cursor }) {
-            if ending.kind == .comment, lexer.text(of: ending).hasPrefix("--") {
+            if ending.kind == .comment, lexer.text(of: ending).hasPrefix("--") || lexer.isUnterminated(ending) {
                 return .empty(at: cursor)
             }
-            if ending.kind == .string, !isTerminated(ending, lexer: lexer) { return .empty(at: cursor) }
+            if ending.kind == .string, lexer.isUnterminated(ending) { return .empty(at: cursor) }
         }
+        guard let name = nameAtCursor(tokens: tokens, cursor: cursor, lexer: lexer) else { return .empty(at: cursor) }
 
-        let prefixToken = tokens.last {
-            $0.range.upperBound == cursor && ($0.kind == .identifier || $0.kind == .keyword || $0.kind == .quotedIdentifier)
-        }
-        let replacementStart = prefixToken?.range.lowerBound ?? cursor
-        let prefix: String = prefixToken.map { token in
-            token.kind == .quotedIdentifier ? lexer.identifierValue(of: token) : lexer.text(of: token)
-        } ?? ""
+        let replacementStart = name.replacementRange.lowerBound
         let before = tokens.filter { $0.range.upperBound <= replacementStart && $0.kind != .comment }
         let significant = tokens.filter { $0.kind != .comment }
         let scope = SQLTableReferences.references(tokens: significant, lexer: lexer)
 
-        var candidates: [CompletionItem]
-        var missing: [TableKey] = []
-        var missingDatabases: [String] = []
+        let candidates: [CompletionItem]
+        var missing = MissingSchema()
         var expectsObjectName = false
+        var allowsNumericName = true
         if let last = before.last, isDot(last, lexer) {
-            let qualifier = qualifierChain(before: before, lexer: lexer)
-            (candidates, missing) = memberCandidates(qualifier: qualifier, scope: scope, schema: schema)
-            if let database = qualifier.first, qualifier.count == 1, schema.isDatabase(database), schema.objects(in: database) == nil {
-                missingDatabases.append(database)
-            }
+            candidates = memberCandidates(qualifier: qualifierChain(before: before, lexer: lexer), scope: scope, schema: schema, missing: &missing)
         } else {
             let context = clauseContext(before: before, lexer: lexer)
-            (candidates, missing) = contextCandidates(context, scope: scope, schema: schema)
-            if case .tableName = context, let current = schema.currentDatabase, schema.objects(in: current) == nil {
-                missingDatabases.append(current)
-            }
+            if name.isNumber, !context.expectsObjectName { return .empty(at: cursor) }
+            let ctes = SQLTableReferences.commonTableNames(tokens: significant, lexer: lexer)
+            candidates = contextCandidates(context, scope: scope, ctes: ctes, schema: schema, missing: &missing)
             expectsObjectName = context.expectsObjectName
+            allowsNumericName = context.expectsObjectName
         }
-        let ranked = rank(candidates, prefix: prefix, limit: limit)
-        return CompletionResult(replacementRange: replacementStart..<cursor, prefix: prefix, items: ranked,
-                                missingColumns: missing, missingDatabases: missingDatabases, expectsObjectName: expectsObjectName)
+        let pool = CompletionPool(candidates)
+        return CompletionResult(replacementRange: name.replacementRange, prefix: name.prefix,
+                                items: CompletionRanking.rank(pool, prefix: name.prefix, limit: limit, quoted: name.isQuoted),
+                                missingColumns: missing.columns, missingDatabases: missing.databases, missingCatalogs: missing.catalogs,
+                                autoOpen: expectsObjectName ? .immediately : .whenTyping,
+                                isQuoted: name.isQuoted, allowsNumericName: allowsNumericName, pool: pool)
+    }
+
+    /// The name token the cursor is in or just after (whole token replaced, the part before the cursor matched), an
+    /// empty name at the cursor when there is none, `nil` where no name can be typed (`1.5|`, `@var|`).
+    static func nameAtCursor(tokens: [SQLToken], cursor: Int, lexer: SQLLexer) -> NameAtCursor? {
+        guard let token = tokens.last(where: { $0.range.lowerBound < cursor && cursor <= $0.range.upperBound && $0.kind != .comment })
+        else { return NameAtCursor(replacementRange: cursor..<cursor, prefix: "", isQuoted: false, isNumber: false) }
+        let start = token.range.lowerBound
+        switch token.kind {
+        case .identifier, .keyword:
+            return NameAtCursor(replacementRange: token.range, prefix: lexer.text(in: start..<cursor), isQuoted: false, isNumber: false)
+        case .quotedIdentifier:
+            // Right after the closing back-quote, the prefix is the whole (unescaped) name.
+            let isWhole = cursor == token.range.upperBound && cursor - start >= 2 && !lexer.isUnterminated(token)
+            let prefix = isWhole ? lexer.identifierValue(of: token)
+                : lexer.text(in: (start + 1)..<cursor).replacingOccurrences(of: "``", with: "`")
+            return NameAtCursor(replacementRange: token.range, prefix: prefix, isQuoted: true, isNumber: false)
+        case .number:
+            // StarRocks names may start with digits (`2024_report`); the lexer has them as numbers.
+            guard lexer.units[token.range].allSatisfy(SQLLexer.isIdentifierPart) else { return nil }
+            let prefix = lexer.text(in: start..<cursor)
+            return NameAtCursor(replacementRange: token.range, prefix: prefix, isQuoted: false, isNumber: CompletionResult.isNumber(prefix))
+        case .variable:
+            return nil
+        case .punctuation, .operator, .string, .comment:
+            return NameAtCursor(replacementRange: cursor..<cursor, prefix: "", isQuoted: false, isNumber: false)
+        }
     }
 
     // MARK: Scope analysis
 
     static func isDot(_ token: SQLToken, _ lexer: SQLLexer) -> Bool {
         token.kind == .punctuation && lexer.units[token.range.lowerBound] == 0x2E
-    }
-
-    static func isTerminated(_ token: SQLToken, lexer: SQLLexer) -> Bool {
-        guard token.range.count >= 2 else { return false }
-        return lexer.units[token.range.upperBound - 1] == lexer.units[token.range.lowerBound]
     }
 
     static func isName(_ token: SQLToken) -> Bool {
@@ -165,6 +159,7 @@ public enum CompletionEngine {
         if lastText == "SHOW" { return .showTarget }
         if lastText == "USE" || (lastText == "CATALOG" && words.count >= 2 && words[words.count - 2] == "SET") { return .database }
         if words.suffix(2) == ["MATERIALIZED", "VIEW"] { return .tableName(materializedViewsOnly: true) }
+        if before.count == 1, ["EXPLAIN", "DESC", "DESCRIBE"].contains(firstWord) { return .explainTarget }
 
         // Walk back within the current parenthesis level to the nearest clause keyword.
         var depth = 0
@@ -190,6 +185,10 @@ public enum CompletionEngine {
                 let lowered = words.joined(separator: " ")
                 return lowered.contains("TABLES") || lowered.contains("ROUTINE") || lowered.contains("LOAD") || lowered.contains("ALTER")
                     ? .database : .tableName(materializedViewsOnly: false)
+            case "FROM" where SQLTableReferences.callsWithFrom.contains(enclosingCall(before: before, at: index, lexer: lexer) ?? ""):
+                return .expression // `EXTRACT(YEAR FROM |`
+            case "ON" where namesTableAfterOn(firstWord: firstWord, words: words, tokens: before, at: index):
+                return distance == 0 ? .tableName(materializedViewsOnly: false) : .expression // `CREATE INDEX i ON |`, `GRANT SELECT ON |`
             case "FROM", "JOIN", "UPDATE", "INTO", "TABLE", "DESC", "DESCRIBE", "OVERWRITE":
                 if distance == 0 || sawComma { return .tableName(materializedViewsOnly: false) }
                 return word == "UPDATE" || word == "INTO" || word == "TABLE" ? .expression : .afterTableReference
@@ -207,78 +206,115 @@ public enum CompletionEngine {
         return .expression
     }
 
-    // MARK: Candidates
-
-    static func memberCandidates(qualifier: [String], scope: [ScopeTable], schema: SchemaSnapshot) -> ([CompletionItem], [TableKey]) {
-        guard let head = qualifier.first else { return ([], []) }
-        let current = schema.currentDatabase
-        switch qualifier.count {
-        case 1:
-            // Precedence: explicit alias, database name, table referenced without alias, catalog, table in current database.
-            if let table = scope.first(where: { $0.alias?.caseInsensitiveCompare(head) == .orderedSame }) {
-                return columnCandidates(of: [table], schema: schema)
-            }
-            if schema.isDatabase(head) {
-                return (objectCandidates(database: head, schema: schema, materializedViewsOnly: false), [])
-            }
-            if let table = scope.first(where: { $0.alias == nil && $0.table.caseInsensitiveCompare(head) == .orderedSame }) {
-                return columnCandidates(of: [table], schema: schema)
-            }
-            if schema.isCatalog(head) {
-                return (schema.catalogs.first { $0.caseInsensitiveCompare(head) == .orderedSame } == schema.currentCatalog
-                    ? databaseCandidates(schema) : [], [])
-            }
-            if let current, schema.object(named: head, in: current) != nil {
-                return columnCandidates(of: [ScopeTable(alias: nil, database: current, table: head, derivedColumns: nil)], schema: schema)
-            }
-            return ([], [])
-        case 2:
-            if schema.isCatalog(head) {
-                return (objectCandidates(database: qualifier[1], schema: schema, materializedViewsOnly: false), [])
-            }
-            return columnCandidates(of: [ScopeTable(alias: nil, database: head, table: qualifier[1], derivedColumns: nil)], schema: schema)
+    /// `ON` at `words[index]` names a table in `CREATE/DROP INDEX name ON` and in `GRANT`/`REVOKE`; elsewhere (a join) it
+    /// does not.
+    static func namesTableAfterOn(firstWord: String, words: [String], tokens: [SQLToken], at index: Int) -> Bool {
+        switch firstWord {
+        case "GRANT", "REVOKE":
+            return true
+        case "CREATE", "DROP":
+            return index >= 2 && isName(tokens[index - 1]) && words[index - 2] == "INDEX"
         default:
-            return columnCandidates(of: [ScopeTable(alias: nil, database: qualifier[qualifier.count - 2],
-                                                    table: qualifier[qualifier.count - 1], derivedColumns: nil)], schema: schema)
+            return false
         }
     }
 
-    static func contextCandidates(_ context: Context, scope: [ScopeTable], schema: SchemaSnapshot) -> ([CompletionItem], [TableKey]) {
+    /// The call whose parentheses enclose `before[index]` (upper-cased), if they belong to a call.
+    static func enclosingCall(before: [SQLToken], at index: Int, lexer: SQLLexer) -> String? {
+        var depth = 0
+        var position = index - 1
+        while position >= 0 {
+            let token = before[position]
+            if token.kind == .punctuation {
+                let text = lexer.text(of: token)
+                if text == ")" { depth += 1 }
+                if text == "(" {
+                    if depth == 0 {
+                        guard position > 0, isName(before[position - 1]) else { return nil }
+                        return lexer.text(of: before[position - 1]).uppercased()
+                    }
+                    depth -= 1
+                }
+            }
+            position -= 1
+        }
+        return nil
+    }
+
+    // MARK: Candidates
+
+    static func memberCandidates(qualifier: [String], scope: [ScopeTable], schema: SchemaSnapshot, missing: inout MissingSchema) -> [CompletionItem] {
+        guard let head = qualifier.first else { return [] }
+        switch qualifier.count {
+        case 1:
+            // Precedence: explicit alias, database, the current database's table over a catalog of that name, catalog, any
+            // other table of the statement. (`FROM lake.|` itself reads as a table `lake`.)
+            if let table = scope.first(where: { $0.alias?.caseInsensitiveCompare(head) == .orderedSame }) {
+                return columnCandidates(of: [table], schema: schema, missing: &missing)
+            }
+            if schema.isDatabase(head) {
+                return objectCandidates(database: head, catalog: schema.currentCatalog, schema: schema, missing: &missing)
+            }
+            let isCurrentTable = schema.currentDatabase.map { schema.object(named: head, in: $0) != nil } ?? false
+            if schema.isCatalog(head), !isCurrentTable {
+                return databaseCandidates(catalog: head, schema: schema, missing: &missing)
+            }
+            if let table = scope.first(where: { $0.alias == nil && $0.table.caseInsensitiveCompare(head) == .orderedSame }) {
+                return columnCandidates(of: [table], schema: schema, missing: &missing)
+            }
+            if let current = schema.currentDatabase, isCurrentTable {
+                return columnCandidates(of: [ScopeTable(alias: nil, database: current, table: head, derivedColumns: nil)], schema: schema,
+                                        missing: &missing)
+            }
+            return []
+        case 2 where schema.isCatalog(head):
+            return objectCandidates(database: qualifier[1], catalog: head, schema: schema, missing: &missing)
+        default:
+            let catalog = qualifier.count >= 3 ? qualifier[qualifier.count - 3] : nil
+            let table = ScopeTable(alias: nil, catalog: catalog, database: qualifier[qualifier.count - 2],
+                                   table: qualifier[qualifier.count - 1], derivedColumns: nil)
+            return columnCandidates(of: [table], schema: schema, missing: &missing)
+        }
+    }
+
+    /// What may follow a statement-leading `EXPLAIN`/`DESC`/`DESCRIBE` besides a table.
+    static let explainableStatements = ["SELECT", "WITH", "INSERT INTO", "UPDATE", "DELETE FROM", "ANALYZE", "COSTS", "VERBOSE", "LOGICAL"]
+
+    static func contextCandidates(_ context: Context, scope: [ScopeTable], ctes: [String], schema: SchemaSnapshot,
+                                  missing: inout MissingSchema) -> [CompletionItem] {
         switch context {
         case .statementStart:
-            return (SQLKeywords.statementStarters.map(keywordItem), [])
+            return SQLKeywords.statementStarters.map(keywordItem)
         case .showTarget:
-            return (SQLKeywords.showTargets.map(keywordItem), [])
+            return SQLKeywords.showTargets.map(keywordItem)
         case .database:
-            return (databaseCandidates(schema) + schema.catalogs.map {
-                CompletionItem(kind: .catalog, label: $0, insertText: quoteIfNeeded($0), detail: "catalog")
-            }, [])
-        case let .tableName(materializedViewsOnly):
-            var items: [CompletionItem] = []
-            if let current = schema.currentDatabase {
-                items += objectCandidates(database: current, schema: schema, materializedViewsOnly: materializedViewsOnly)
-            }
+            return databaseCandidates(schema) + catalogCandidates(schema)
+        case .tableName(materializedViewsOnly: true):
+            return currentObjects(schema, materializedViewsOnly: true, missing: &missing) + databaseCandidates(schema)
+        case .tableName, .explainTarget:
+            var items = ctes.map { CompletionItem(kind: .table, label: $0, insertText: quoteIfNeeded($0), detail: "CTE") }
+            items += currentObjects(schema, materializedViewsOnly: false, missing: &missing)
             items += databaseCandidates(schema)
-            return (items, [])
+            if context == .explainTarget { items += explainableStatements.map(keywordItem) }
+            return items
         case .afterTableReference:
             let keywords = ["WHERE", "JOIN", "LEFT JOIN", "INNER JOIN", "RIGHT JOIN", "FULL OUTER JOIN", "CROSS JOIN",
                             "ON", "USING", "AS", "GROUP BY", "ORDER BY", "HAVING", "LIMIT", "UNION ALL", "PARTITION"]
-            return (keywords.map(keywordItem), [])
+            return keywords.map(keywordItem)
         case .expression:
-            let (columns, missing) = columnCandidates(of: scope, schema: schema)
+            let columns = columnCandidates(of: scope, schema: schema, missing: &missing)
             let aliases = scope.compactMap(\.alias).map {
                 CompletionItem(kind: .alias, label: $0, insertText: quoteIfNeeded($0), detail: "alias")
             }
             let functions = SQLFunctions.all.map {
                 CompletionItem(kind: .function, label: $0.name, insertText: $0.name + "(", detail: $0.signature)
             }
-            return (columns + aliases + functions + SQLKeywords.clauseKeywords.map(keywordItem), missing)
+            return columns + aliases + functions + SQLKeywords.clauseKeywords.map(keywordItem)
         }
     }
 
-    static func columnCandidates(of tables: [ScopeTable], schema: SchemaSnapshot) -> ([CompletionItem], [TableKey]) {
+    static func columnCandidates(of tables: [ScopeTable], schema: SchemaSnapshot, missing: inout MissingSchema) -> [CompletionItem] {
         var items: [CompletionItem] = []
-        var missing: [TableKey] = []
         var seen = Set<String>()
         for table in tables {
             let source = table.alias ?? table.table
@@ -289,9 +325,9 @@ public enum CompletionEngine {
                 continue
             }
             guard let database = table.database ?? schema.currentDatabase else { continue }
-            guard let columns = schema.columns(database: database, table: table.table) else {
-                if schema.object(named: table.table, in: database) != nil || table.database != nil {
-                    missing.append(TableKey(database: database, table: table.table))
+            guard let columns = schema.columns(database: database, table: table.table, catalog: table.catalog) else {
+                if table.database != nil || schema.object(named: table.table, in: database, catalog: table.catalog) != nil {
+                    missing.columns.append(schema.key(database: database, table: table.table, catalog: table.catalog))
                 }
                 continue
             }
@@ -300,11 +336,23 @@ public enum CompletionEngine {
                                             detail: "\(column.columnType) · \(table.table)"))
             }
         }
-        return (items, missing)
+        return items
     }
 
-    static func objectCandidates(database: String, schema: SchemaSnapshot, materializedViewsOnly: Bool) -> [CompletionItem] {
-        (schema.objects(in: database) ?? []).compactMap { object in
+    /// The current database's objects.
+    static func currentObjects(_ schema: SchemaSnapshot, materializedViewsOnly: Bool, missing: inout MissingSchema) -> [CompletionItem] {
+        guard let current = schema.currentDatabase else { return [] }
+        return objectCandidates(database: current, catalog: schema.currentCatalog, schema: schema,
+                                materializedViewsOnly: materializedViewsOnly, missing: &missing)
+    }
+
+    static func objectCandidates(database: String, catalog: String, schema: SchemaSnapshot, materializedViewsOnly: Bool = false,
+                                 missing: inout MissingSchema) -> [CompletionItem] {
+        guard let objects = schema.objects(in: database, catalog: catalog) else {
+            missing.databases.append(schema.path(database: database, catalog: catalog))
+            return []
+        }
+        return objects.compactMap { object in
             let kind: CompletionItem.Kind
             switch object.kind {
             case .table: kind = .table
@@ -320,7 +368,23 @@ public enum CompletionEngine {
     }
 
     static func databaseCandidates(_ schema: SchemaSnapshot) -> [CompletionItem] {
-        schema.databases.map { CompletionItem(kind: .database, label: $0, insertText: quoteIfNeeded($0), detail: "database") }
+        schema.databases.map(databaseItem)
+    }
+
+    static func databaseCandidates(catalog: String, schema: SchemaSnapshot, missing: inout MissingSchema) -> [CompletionItem] {
+        guard let databases = schema.databases(in: catalog) else {
+            missing.catalogs.append(catalog)
+            return []
+        }
+        return databases.map(databaseItem)
+    }
+
+    static func databaseItem(_ name: String) -> CompletionItem {
+        CompletionItem(kind: .database, label: name, insertText: quoteIfNeeded(name), detail: "database")
+    }
+
+    static func catalogCandidates(_ schema: SchemaSnapshot) -> [CompletionItem] {
+        schema.catalogs.map { CompletionItem(kind: .catalog, label: $0, insertText: quoteIfNeeded($0), detail: "catalog") }
     }
 
     static func keywordItem(_ keyword: String) -> CompletionItem {
@@ -334,41 +398,5 @@ public enum CompletionEngine {
         }
         if simple, !SQLKeywords.reserved.contains(name.uppercased()) { return name }
         return SQLText.quoteIdentifier(name)
-    }
-
-    // MARK: Ranking
-
-    /// Prefix matches first, then word-boundary matches (`cd` → `city_daily`), then subsequences.
-    static func rank(_ items: [CompletionItem], prefix: String, limit: Int) -> [CompletionItem] {
-        let needle = prefix.lowercased()
-        var scored: [(item: CompletionItem, score: Int)] = []
-        scored.reserveCapacity(items.count)
-        var seen = Set<String>()
-        for item in items where seen.insert(item.id).inserted {
-            let score = matchScore(label: item.label.lowercased(), needle: needle)
-            if score > 0 { scored.append((item, score)) }
-        }
-        scored.sort { lhs, rhs in
-            if lhs.score != rhs.score { return lhs.score > rhs.score }
-            if lhs.item.kind != rhs.item.kind { return lhs.item.kind.rawValue < rhs.item.kind.rawValue }
-            return lhs.item.label.localizedStandardCompare(rhs.item.label) == .orderedAscending
-        }
-        return scored.prefix(max(0, limit)).map(\.item)
-    }
-
-    static func matchScore(label: String, needle: String) -> Int {
-        if needle.isEmpty { return 1 }
-        if label == needle { return 5 }
-        if label.hasPrefix(needle) { return 4 }
-        let words = label.split(whereSeparator: { $0 == "_" || $0 == " " || $0 == "." })
-        if words.dropFirst().contains(where: { $0.hasPrefix(needle) }) { return 3 }
-        let initials = String(words.compactMap(\.first))
-        if initials.hasPrefix(needle) { return 2 }
-        var remaining = Substring(needle)
-        for character in label where character == remaining.first {
-            remaining = remaining.dropFirst()
-            if remaining.isEmpty { return 1 }
-        }
-        return 0
     }
 }

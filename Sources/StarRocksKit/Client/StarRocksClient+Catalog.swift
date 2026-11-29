@@ -101,30 +101,48 @@ extension StarRocksClient {
         return Self.describeColumns(result)
     }
 
-    /// Columns keyed by table name, for the given tables (at most 100) or a whole database.
+    /// Columns keyed by table name, for the given tables or a whole database of the internal catalog. Every table asked
+    /// for is queried, in batches of `columnQueryBatch`; a table missing from the result does not exist (or is not visible).
     public func columnsByTable(database: String, tables: [String]? = nil) async throws -> [String: [ColumnInfo]] {
-        var sql = """
-            SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_DEFAULT, IS_NULLABLE, DATA_TYPE, COLUMN_TYPE, \
-            COLUMN_KEY, EXTRA, COLUMN_COMMENT FROM information_schema.columns WHERE TABLE_SCHEMA = \(SQLText.literal(database))
-            """
-        if let tables {
-            guard !tables.isEmpty else { return [:] }
-            sql += " AND TABLE_NAME IN (\(tables.prefix(100).map(SQLText.literal).joined(separator: ", ")))"
-        }
-        let result = try await execute(sql)
         var columns: [String: [ColumnInfo]] = [:]
-        for record in result.records {
-            guard let tableName = record.text("TABLE_NAME"), let name = record.text("COLUMN_NAME") else { continue }
-            let dataType = record.text("DATA_TYPE") ?? ""
-            let extra = record.text("EXTRA")
-            columns[tableName, default: []].append(ColumnInfo(
-                name: name, ordinal: Int(clamping: record.int("ORDINAL_POSITION") ?? 0), dataType: dataType,
-                columnType: record.text("COLUMN_TYPE") ?? dataType, isNullable: record.text("IS_NULLABLE")?.uppercased() != "NO",
-                isKey: !(record.text("COLUMN_KEY") ?? "").isEmpty, defaultValue: record.text("COLUMN_DEFAULT"),
-                aggregation: Self.aggregation(extra), comment: record.text("COLUMN_COMMENT")))
+        for sql in Self.columnQueries(database: database, tables: tables) {
+            for record in try await execute(sql).records {
+                guard let table = record.text("TABLE_NAME"), let column = Self.column(record) else { continue }
+                columns[table, default: []].append(column)
+            }
         }
         for key in columns.keys { columns[key]?.sort { $0.ordinal < $1.ordinal } }
         return columns
+    }
+
+    /// Tables per `IN` list in `columnsByTable`.
+    static let columnQueryBatch = 200
+
+    /// The `information_schema.columns` queries for `tables` (`nil`: the whole database; empty: none).
+    static func columnQueries(database: String, tables: [String]?) -> [String] {
+        let base = """
+            SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_DEFAULT, IS_NULLABLE, DATA_TYPE, COLUMN_TYPE, \
+            COLUMN_KEY, EXTRA, COLUMN_COMMENT FROM information_schema.columns WHERE TABLE_SCHEMA = \(SQLText.literal(database))
+            """
+        guard let tables else { return [base] }
+        return stride(from: 0, to: tables.count, by: columnQueryBatch).map { (start: Int) -> String in
+            let batch = tables[start..<min(start + columnQueryBatch, tables.count)]
+            return base + " AND TABLE_NAME IN (\(batch.map(SQLText.literal).joined(separator: ", ")))"
+        }
+    }
+
+    static func column(_ record: Record) -> ColumnInfo? {
+        guard let name = record.text("COLUMN_NAME") else { return nil }
+        let dataType = record.text("DATA_TYPE") ?? ""
+        return ColumnInfo(name: name, ordinal: Int(clamping: record.int("ORDINAL_POSITION") ?? 0), dataType: dataType,
+                          columnType: record.text("COLUMN_TYPE") ?? dataType, isNullable: record.text("IS_NULLABLE")?.uppercased() != "NO",
+                          isKey: !(record.text("COLUMN_KEY") ?? "").isEmpty, defaultValue: record.text("COLUMN_DEFAULT"),
+                          aggregation: aggregation(record.text("EXTRA")), comment: record.text("COLUMN_COMMENT"))
+    }
+
+    /// Columns of one table of any catalog, as `DESC` reports them. For an external catalog this asks its metastore.
+    public func describedColumns(catalog: String, database: String, table: String) async throws -> [ColumnInfo] {
+        Self.describeColumns(try await execute("DESC \(SQLText.qualified(catalog, database, table))"))
     }
 
     static func aggregation(_ extra: String?) -> String? {
