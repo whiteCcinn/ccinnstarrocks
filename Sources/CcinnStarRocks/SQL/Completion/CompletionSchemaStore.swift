@@ -157,9 +157,22 @@ final class CompletionSchemaStore {
         counter &+= 1
         lists[objects.database] = LoadedList(id: counter, objects: objects, loadedAt: now())
         listFailures[objects.database] = nil
+        cachedSnapshot = nil
+        forgetColumnsNotListed(in: objects)
         relationships.setDeclared(objects.declared, of: objects.database)
         schemaChanged()
         if objects.database == focused { startBackground(objects.database) }
+    }
+
+    /// Tables that are gone (dropped elsewhere, or with their database). Not where another database of that name in other
+    /// letter case may have them.
+    private func forgetColumnsNotListed(in objects: CompletionObjectList) {
+        let path = objects.database.path
+        guard databaseSpellings[path]?.count == 1 else { return }
+        let gone = columns.columns.keys.filter { (key: TableKey) -> Bool in
+            key.databasePath == path && objects.index.object(named: key.table) == nil
+        }
+        if !gone.isEmpty { columns.invalidate(gone) }
     }
 
     func objectsDidFail(_ database: ServerDatabase) {
@@ -210,7 +223,7 @@ final class CompletionSchemaStore {
     func hasDatabases(of catalog: String) -> Bool { databases[catalog] != nil }
 
     /// Whether a loaded object list has that table or view.
-    func lists(_ key: TableKey) -> Bool {
+    func isListed(_ key: TableKey) -> Bool {
         (databaseSpellings[key.databasePath] ?? []).contains { (database: ServerDatabase) -> Bool in
             lists[database]?.objects.index.object(named: key.table) != nil
         }
@@ -253,7 +266,7 @@ final class CompletionSchemaStore {
         var tasks: [UInt64: Task<Void, Never>] = [:]
         var fresh: [TableKey] = []
         // A remote metastore is asked only about tables it lists, not about every half-typed name.
-        for key in Set(keys) where key.databasePath.isInternal || lists(key) {
+        for key in Set(keys) where key.databasePath.isInternal || isListed(key) {
             if let running = columnLoads[key] {
                 tasks[running.id] = running.task
             } else if columns.needsLoad(key, now: moment) {
@@ -324,8 +337,9 @@ final class CompletionSchemaStore {
         let checksAge = moment.timeIntervalSince(lastStaleCheck) > Self.staleCheckInterval
         if checksAge {
             lastStaleCheck = moment
-            let inUse = [current.flatMap(listed)].compactMap { $0 } + used.compactMap { databaseSpellings[$0]?.first }
-            for database in Set(inUse) where database.isInternal {
+            var inUse = Set(used.compactMap { databaseSpellings[$0]?.first })
+            if let current = current.flatMap(listed) { inUse.insert(current) }
+            for database in inUse where database.isInternal {
                 guard let list = lists[database], SchemaCachePolicy.isStale(loadedAt: list.loadedAt, now: moment),
                       SchemaCachePolicy.mayRetry(failedAt: listFailures[database], now: moment) else { continue }
                 Task { [weak self] in await self?.loadObjectList(database, true) }
@@ -385,7 +399,8 @@ final class CompletionSchemaStore {
     }
 
     private func refocus() {
-        let database = focusRequest.flatMap { $0.isInternal ? listed($0) : nil }.flatMap { $0.isSystem ? nil : $0 }
+        var database: ServerDatabase?
+        if let wanted = focusRequest, wanted.isInternal, !wanted.isSystem { database = listed(wanted) }
         if database != focused {
             focused = database
             // Its current query finishes and its answer is kept: killing a query costs the server more.
@@ -401,8 +416,9 @@ final class CompletionSchemaStore {
 
     private func resumeBackground(checksAge: Bool) {
         guard let focused, let list = lists[focused], !background.isRunning else { return }
-        let isDue = preloadedLists[focused] != list.id || (checksAge && !columns.stale(now: now()).isEmpty)
-        if isDue { startBackground(focused) }
+        let hasNewList: Bool = preloadedLists[focused] != list.id
+        let hasOldColumns: Bool = checksAge && !columns.stale(now: now()).isEmpty
+        if hasNewList || hasOldColumns { startBackground(focused) }
     }
 
     private func startBackground(_ database: ServerDatabase) {

@@ -149,7 +149,10 @@ final class SQLTabModel {
 
     unowned let workspace: WorkspaceModel
     private let session: SQLSession
+    /// Outlives the workspace: a statement that ends after its window closed is recorded all the same.
+    private let history: QueryHistoryStore
     private var runTask: Task<Void, Never>?
+    @ObservationIgnored private var isClosed = false
     private var lintTask: Task<Void, Never>?
     private var editorEditPending = false
     /// Line starts of `text`, maintained edit by edit (positions without scanning the text).
@@ -256,6 +259,7 @@ final class SQLTabModel {
         self.database = database
         self.catalog = catalog
         self.workspace = workspace
+        history = workspace.history
         session = workspace.client.openSession(database: database, catalog: catalog)
         self.selection = NSRange(location: (text as NSString).length, length: 0)
         scheduleLint(after: .zero)
@@ -442,7 +446,7 @@ final class SQLTabModel {
             if let rowSet = outcome.rowSet { historyEntry.rowCount = rowSet.rows.count }
             historyEntry.affectedRows = results.reduce(0) { $0 &+ $1.affectedRows }
             setContext(database: await session.database, catalog: await session.catalog)
-            if kind == .definition || kind == .use { refreshSidebar(after: sql) }
+            if !isClosed, kind == .definition || kind == .use { refreshSidebar(after: sql) }
         } catch {
             outcome.errorMessage = describe(error)
             outcome.errorCode = (error as? StarRocksError)?.code
@@ -460,8 +464,8 @@ final class SQLTabModel {
             if let diagnostic { serverDiagnostics.append(diagnostic) }
         }
         outcome.isRunning = false
-        await workspace.history.append(historyEntry)
-        workspace.completionUsage.historyDidChange()
+        await history.append(historyEntry)
+        if !isClosed { workspace.completionUsage.historyDidChange() }
         return outcome.errorMessage == nil
     }
 
@@ -499,7 +503,8 @@ final class SQLTabModel {
         guard newDatabase != database || newCatalog != catalog else { return }
         database = newDatabase
         catalog = newCatalog
-        workspace.completionContextDidChange()
+        // A statement can end after the tab and its window are closed, when the workspace may be gone.
+        if !isClosed { workspace.completionContextDidChange() }
     }
 
     /// Changes the session database (`USE`).
@@ -513,7 +518,7 @@ final class SQLTabModel {
                 _ = try await session.run("USE \(SQLText.qualified(workspace.selectedCatalog, name))")
                 setContext(database: await session.database, catalog: await session.catalog)
             } catch {
-                workspace.showToast(describe(error), isError: true)
+                if !isClosed { workspace.showToast(describe(error), isError: true) }
             }
         }
     }
@@ -613,6 +618,7 @@ final class SQLTabModel {
     }
 
     func close() {
+        isClosed = true
         runTask?.cancel()
         lintTask?.cancel()
         if let pendingConfirmation { pendingConfirmation.continuation.resume(returning: false) }

@@ -166,10 +166,33 @@ struct CompletionSchemaRequestTests {
         #expect(second.columns("shop", "orders") != nil)
     }
 
+    // The window closes while requests wait, on a query of their own and on a list still loading: they end, whether the
+    // server gives up its query or answers it, and closing twice is closing once.
+    @Test(arguments: [false, true])
+    func requestsThatWaitEndWhenTheWindowCloses(theServerAnswersAnyway: Bool) async {
+        let harness = harness()
+        if theServerAnswersAnyway { await server.answerCancelledQueries() }
+        harness.publish("shop")
+        await server.hold()
+        let running = harness.store.load(columns: [key("orders")], databases: [])
+        let joined = harness.store.load(columns: [key("orders"), key("customers")], databases: [])
+        let behindAList = harness.store.load(columns: [key("leads", in: "crm")], databases: [DatabasePath(database: "crm")])
+        #expect(await harness.eventually { await server.heldQueries.count >= 2 })
+        harness.store.stop()
+        harness.store.stop()
+        await server.release()
+        for task in [running, joined, behindAList] { await task.value }
+        await harness.store.load(columns: [key("orders")], databases: [DatabasePath(database: "crm")]).value
+        #expect(harness.columns("shop", "orders") == nil)
+        #expect(await server.expiredGates == 0)
+    }
+
     // Closing the window, then connecting again: the old window's late answers go nowhere.
-    @Test func nothingArrivesAfterStop() async {
+    @Test(arguments: [false, true])
+    func nothingArrivesAfterStop(theServerAnswersAnyway: Bool) async {
         let harness = harness()
         harness.publish("shop")
+        if theServerAnswersAnyway { await server.answerCancelledQueries() }
         await server.hold()
         let loading = harness.store.load(columns: [key("orders")], databases: [])
         #expect(await harness.eventually { await !server.heldQueries.isEmpty })
@@ -224,6 +247,7 @@ struct CompletionSchemaChangeTests {
         // A request right after the DDL does not wait for the old answer.
         await harness.store.load(columns: [key("orders")], databases: []).value
         #expect(harness.columns("shop", "orders") == ["id", "paid_at"])
+        #expect(await server.heldQueries.count == 1, "the older query is still out")
         await server.release()
         await before.value
         #expect(harness.columns("shop", "orders") == ["id", "paid_at"], "the older answer arrived last and is ignored")
@@ -239,6 +263,23 @@ struct CompletionSchemaChangeTests {
         #expect(harness.snapshot("shop").object(named: "refunds", in: "shop") != nil)
         await harness.store.load(columns: [key("refunds")], databases: []).value
         #expect(harness.columns("shop", "refunds") == ["id"], "having been missing does not delay it")
+    }
+
+    // Dropped by another client, or with its database (DROP DATABASE, then CREATE DATABASE): only the new list says so.
+    @Test func columnsOfTablesNoLongerListedAreForgotten() async {
+        let harness = harness()
+        await harness.store.load(columns: [key("orders"), key("customers")], databases: []).value
+        harness.list(["orders"], in: "shop")
+        let version = harness.store.version
+        harness.publish("shop")
+        #expect(harness.columns("shop", "customers") == nil)
+        #expect(harness.columns("shop", "orders") == ["id"])
+        #expect(harness.store.version == version + 1)
+        harness.setDatabases(["shop", "Shop"])
+        harness.publish("shop")
+        harness.objectLists["Shop"] = []
+        harness.publish("Shop")
+        #expect(harness.columns("shop", "orders") == ["id"], "another database of that name in other letter case may have it")
     }
 
     // The caller reloads the object list after DDL; the constraints come with it, without a query of their own.
@@ -462,8 +503,10 @@ struct CompletionPreloadTests {
         #expect(await server.columnQueries.count == 1)
     }
 
-    @Test func stoppingCancelsTheRunningQuery() async {
+    @Test(arguments: [false, true])
+    func stoppingCancelsTheRunningQuery(theServerAnswersAnyway: Bool) async {
         let (server, harness) = shop(1_000)
+        if theServerAnswersAnyway { await server.answerCancelledQueries() }
         harness.publish("shop")
         await server.hold()
         harness.focus("shop")
@@ -769,6 +812,59 @@ struct SerialBackgroundWorkTests {
         await gate.open()
         await settle()
         #expect(log == ["a", "a ends", "c"], "b was replaced before it began")
+        #expect(!work.isRunning)
+    }
+
+    @Test func cancelledWhileQueuedItNeverBegins() async {
+        let work = SerialBackgroundWork()
+        let gate = Gate()
+        var log: [String] = []
+        work.start { _ in
+            log.append("running")
+            await gate.pass()
+        }
+        await settle()
+        work.start { _ in log.append("queued") }
+        work.cancel()
+        #expect(!work.isRunning)
+        await gate.open()
+        await settle()
+        #expect(log == ["running"])
+        work.start { _ in log.append("later") }
+        await settle()
+        #expect(log == ["running", "later"], "cancelling blocks nothing that comes after")
+        #expect(!work.isRunning)
+    }
+
+    @Test func cancelledWhileRunningItsStepIsCancelledOnceOrTwice() async {
+        for times in 1...2 {
+            let work = SerialBackgroundWork()
+            let gate = Gate()
+            var wasCancelled: Bool?
+            var wentOn: Bool?
+            work.start { piece in
+                await gate.pass()
+                wasCancelled = Task.isCancelled
+                wentOn = work.isCurrent(piece)
+            }
+            await settle()
+            for _ in 0..<times { work.cancel() }
+            #expect(!work.isRunning)
+            await gate.open()
+            await settle()
+            #expect(wasCancelled == true && wentOn == false)
+        }
+    }
+
+    @Test func cancellingNothingIsHarmless() async {
+        let work = SerialBackgroundWork()
+        work.cancel()
+        work.end()
+        work.cancel()
+        var log: [String] = []
+        work.start { _ in log.append("a") }
+        await settle()
+        #expect(log == ["a"])
         #expect(!work.isRunning)
     }
 

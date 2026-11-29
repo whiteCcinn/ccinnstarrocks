@@ -45,7 +45,7 @@ struct SQLCompletionSource {
         case .snippet, .column, .alias, .database, .catalog, .function, .value, .dataType, .keyword: return
         }
         let mentioned = SQLMentionedNames(sql: item.insertText, currentCatalog: catalog, currentDatabase: database, maxLength: 1_000)
-        schema.load(columns: mentioned.tables.filter { schema.lists($0) }, databases: [])
+        schema.load(columns: mentioned.tables.filter { schema.isListed($0) }, databases: [])
     }
 
     private func loadMissing(of result: CompletionResult) -> Task<Void, Never>? {

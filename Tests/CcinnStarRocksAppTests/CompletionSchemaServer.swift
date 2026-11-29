@@ -24,8 +24,14 @@ actor CompletionSchemaServer {
     private(set) var columnQueriesInFlight = 0
     private(set) var mostColumnQueriesInFlight = 0
     private var columnError: (any Error)?
+    /// A cancelled query's answer arrives all the same: it was already on its way.
+    private var answersCancelledQueries = false
     private var holds: (@Sendable (ColumnQuery) -> Bool)?
-    private var held: [(query: ColumnQuery, gate: CheckedContinuation<Void, Never>)] = []
+    private var held: [(id: Int, query: ColumnQuery, gate: CheckedContinuation<Void, Never>)] = []
+    private var heldCount = 0
+    /// Gates nobody opened in time: the test that waits behind one fails instead of hanging.
+    private(set) var expiredGates = 0
+    private static let gateLifetime = Duration.seconds(20)
 
     init(tables: [String: [String: [ColumnInfo]]] = [:]) {
         self.tables = tables
@@ -33,7 +39,9 @@ actor CompletionSchemaServer {
 
     /// `count` tables `t0`, `t1`, … with one column `id`.
     static func numbered(_ count: Int) -> [String: [ColumnInfo]] {
-        Dictionary(uniqueKeysWithValues: (0..<count).map { ("t\($0)", [column("id")]) })
+        var tables: [String: [ColumnInfo]] = [:]
+        for index in 0..<count { tables["t\(index)"] = [column("id")] }
+        return tables
     }
 
     func set(_ table: String, _ columns: [ColumnInfo]?, in database: String) { tables[database, default: [:]][table] = columns }
@@ -42,6 +50,7 @@ actor CompletionSchemaServer {
     /// Column queries that match wait for `release`.
     func hold(_ matching: @escaping @Sendable (ColumnQuery) -> Bool = { _ in true }) { holds = matching }
     func stopHolding() { holds = nil }
+    func answerCancelledQueries() { answersCancelledQueries = true }
 
     var heldQueries: [ColumnQuery] { held.map(\.query) }
 
@@ -68,12 +77,28 @@ actor CompletionSchemaServer {
         var answer: [String: [ColumnInfo]] = [:]
         for table in wanted ?? Array(known.keys) { answer[table] = known[table] }
         let error = columnError
-        if holds?(query) == true {
-            await withCheckedContinuation { gate in held.append((query, gate)) }
-        }
-        if Task.isCancelled { throw StarRocksError.cancelled() }
+        if holds?(query) == true { await waitAtGate(query) }
+        if Task.isCancelled, !answersCancelledQueries { throw StarRocksError.cancelled() }
         if let error { throw error }
         return answer
+    }
+
+    private func waitAtGate(_ query: ColumnQuery) async {
+        heldCount += 1
+        let id = heldCount
+        await withCheckedContinuation { gate in
+            held.append((id, query, gate))
+            Task { [weak self] in
+                try? await Task.sleep(for: Self.gateLifetime)
+                await self?.expireGate(id)
+            }
+        }
+    }
+
+    private func expireGate(_ id: Int) {
+        guard let index = held.firstIndex(where: { $0.id == id }) else { return }
+        expiredGates += 1
+        held.remove(at: index).gate.resume()
     }
 
     func knownRelationships(_ previous: KnownRelationships?) -> KnownRelationships? {
