@@ -363,6 +363,27 @@ struct CompletionSchemaChangeTests {
         #expect(harness.snapshot("shop").objects(in: "crm")?.isEmpty == true)
     }
 
+    @Test func aListOfADatabaseNoLongerListedIsNotKept() async {
+        let harness = harness()
+        harness.setDatabases(["shop"])
+        harness.list([], in: "crm")
+        harness.publish("crm") // it was on its way
+        #expect(harness.snapshot("shop").objects(in: "crm") == nil)
+        harness.setDatabases(["shop", "crm"])
+        harness.list(["leads"], in: "crm")
+        await harness.store.load(columns: [], databases: [DatabasePath(database: "crm")]).value
+        #expect(harness.snapshot("shop").objects(in: "crm")?.map(\.name) == ["leads"])
+    }
+
+    @Test func listsThatArriveBeforeTheDatabasesAreKnownAreKept() async {
+        let harness = CompletionSchemaHarness(server)
+        harness.list(["orders"], in: "shop")
+        harness.publish("shop")
+        #expect(harness.snapshot("shop").objects(in: "shop") != nil)
+        harness.setDatabases(["shop"])
+        #expect(harness.snapshot("shop").objects(in: "shop") != nil)
+    }
+
     @Test func refreshLoadsEverythingAgain() async {
         let harness = harness()
         await harness.store.load(columns: [key("orders"), key("gone")], databases: []).value

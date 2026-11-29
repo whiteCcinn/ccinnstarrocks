@@ -181,7 +181,9 @@ final class WorkspaceModel {
         let catalog = selectedCatalog
         do {
             let names = try await client.databases(catalog: catalog)
-            guard catalog == selectedCatalog else { return } // the user switched catalogs meanwhile
+            // The user switched catalogs meanwhile, or closed the window.
+            guard catalog == selectedCatalog, !isShutDown else { return }
+            forgetObjects(except: Set(names))
             databases = names
             databasesError = nil
             completionSchema.setDatabases(names, in: catalog)
@@ -196,6 +198,16 @@ final class WorkspaceModel {
         } catch {
             guard catalog == selectedCatalog else { return }
             databasesError = describe(error)
+        }
+    }
+
+    /// The lists of databases that are gone, those on their way included.
+    private func forgetObjects(except names: Set<String>) {
+        for database in Set(databaseStates.keys).union(objectLoads.keys) where !names.contains(database) {
+            objectLoadGenerations[database] = nil
+            objectLoads[database]?.cancel()
+            objectLoads[database] = nil
+            databaseStates[database] = nil
         }
     }
 

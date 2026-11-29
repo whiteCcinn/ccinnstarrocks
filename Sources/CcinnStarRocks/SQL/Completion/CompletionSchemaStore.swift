@@ -175,7 +175,8 @@ final class CompletionSchemaStore {
     private func hasColumns(of path: DatabasePath) -> Bool { columns.columns.keys.contains { $0.databasePath == path } }
 
     func objectsDidLoad(_ objects: CompletionObjectList) {
-        guard !isStopped else { return }
+        // A list still on its way when its database was dropped says nothing about one created in its place.
+        guard !isStopped, databases[objects.database.catalog]?.contains(objects.database.name) ?? true else { return }
         counter &+= 1
         lists[objects.database] = LoadedList(id: counter, objects: objects, loadedAt: now())
         listFailures[objects.database] = nil
