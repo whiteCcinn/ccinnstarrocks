@@ -3,7 +3,7 @@
 All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.6.0] - 2026-11-30
 
 ### Added
 
@@ -15,7 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   - `CREATE TABLE` and materialized views: types, keys, distribution, partitions, properties by name; `ROUTINE LOAD`, `SUBMIT TASK`, `REFRESH`, `EXPORT`, `BACKUP`, `LOAD LABEL` and the other StarRocks statements up to the names they take;
   - materialized views where only those fit; catalogs wherever a table name starts.
 
-  Every keyword offered at every place of 136 statements was put to the parser of 4.1.7: 4,011 offers, none refused.
+  The phrases offered were put to the parser of StarRocks 4.1; 3.3 was not checked.
 - **Completion knows other catalogs:** the databases of `lake.`, the tables of `lake.web.` and the columns of `lake.web.events`. They load when the editor names them, never in the background, since every such question goes to a remote metastore.
 - **Columns are at hand before they are asked for:** those of the current database load in the background. StarRocks scans a whole database for any list of two tables or more, so the tables the editor names load one by one and the rest in a single query; a database of more than 2,000 tables is never read as a whole.
 - **Settings → General → SQL completion:** suggest while typing, keyword case, column qualification, table aliases; part of the settings backup.
@@ -36,6 +36,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Reserved words are back-quoted:** columns named `text`, `json`, `read`, `check`, `groups` and 62 other words StarRocks does not accept as a name were completed without back-quotes.
 - **Schema stays current:** cached tables and columns reload after five minutes, DDL run in the editor reloads what it names, and a database whose list cannot be read is asked again after a minute instead of on every key. A new query tab knows its default database right away.
 - **Closing a window while its work goes on** (a statement being started, an export, a refresh or an action of the Operations tab, an object's details) could end the app.
+
+### Known limits
+
+- Tables whose names differ only by letter case share their columns in completion.
+- Words that only some StarRocks versions have can be offered on others.
 
 ## [1.5.1] - 2026-11-19
 

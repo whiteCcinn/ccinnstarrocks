@@ -52,12 +52,12 @@ CcinnStarRocks puts all of that one click away, in a native SwiftUI/AppKit app w
   - Refresh history from task runs.
   - One-click refresh, force refresh, cancel and re-activate.
 - **SQL workbench**
-  - Syntax highlighting, and context-aware completion for:
-    - catalogs, databases and tables,
-    - columns through aliases, sub-queries and CTEs,
-    - StarRocks functions.
+  - Syntax highlighting, and completion that follows the grammar: only what can stand at the cursor, with names resolved per query block.
+    - Catalogs, databases, tables and materialized views, and columns through aliases, sub-queries, CTEs, `LATERAL` and the branches of a `UNION`.
+    - Joins with their `ON` conditions, from foreign keys, the knowledge base or matching names; `GROUP BY` and `INSERT` column lists; types, keys, distribution and properties in `CREATE TABLE`.
+    - 368 functions, reserved words back-quoted, and matching by word initials (`oit` finds `order_items`).
 
-    The table list opens as soon as you type a space after `FROM`, `JOIN`, `INTO`, `UPDATE` or `TABLE`, and the database list after `USE`.
+    It opens while you type, narrows with every key and, in a script of 20,000 lines, costs only what you change. Settings → General → SQL completion has the letter case, qualification and aliases.
   - Run the current statement, the selection or the whole script. Plain `SELECT`s get an automatic `LIMIT`.
   - `EXPLAIN` / `EXPLAIN COSTS`, and **real cancellation with `KILL QUERY`**.
   - Errors are underlined at their exact position, with the message next to the line. Unknown columns, tables and databases are found by name even when StarRocks reports no position. The marker follows your edits and disappears once you change the failing statement.
