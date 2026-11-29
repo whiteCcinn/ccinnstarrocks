@@ -142,6 +142,9 @@ public struct SchemaSnapshot: Sendable {
         indexes[path(database: database, catalog: catalog)]
     }
 
+    /// The index of the current database, if it has loaded.
+    var currentIndex: SchemaIndex? { currentDatabase.flatMap { index(of: $0) } }
+
     public func objects(in database: String, catalog: String? = nil) -> [ObjectEntry]? {
         index(of: database, catalog: catalog)?.objects
     }

@@ -416,7 +416,7 @@ struct CompletionPopupTests {
         harness.render()
         harness.typeAtEnd("crm")
         #expect(try await harness.shownCompletions() == ["crm_pipeline", "mv_report_crm_hour"])
-        try await harness.waitForCompletions(["crm_contact", "crm_pipeline", "dw_sales_crm_funnel_daily", "mv_report_crm_hour"])
+        try await harness.waitForCompletions(["crm_contact", "crm_pipeline", "mv_report_crm_hour", "dw_sales_crm_funnel_daily"])
         harness.textView.doCommand(by: #selector(NSResponder.insertNewline(_:)))
         #expect(harness.textView.string == "select * from crm_contact")
     }
@@ -428,7 +428,7 @@ struct CompletionPopupTests {
         harness.typeAtEnd("crm")
         #expect(try await harness.shownCompletions() == ["crm_pipeline", "mv_report_crm_hour"])
         harness.textView.doCommand(by: #selector(NSResponder.moveDown(_:)))
-        try await harness.waitForCompletions(["crm_contact", "crm_pipeline", "dw_sales_crm_funnel_daily", "mv_report_crm_hour"])
+        try await harness.waitForCompletions(["crm_contact", "crm_pipeline", "mv_report_crm_hour", "dw_sales_crm_funnel_daily"])
         harness.textView.doCommand(by: #selector(NSResponder.insertNewline(_:)))
         #expect(harness.textView.string == "select * from mv_report_crm_hour")
     }

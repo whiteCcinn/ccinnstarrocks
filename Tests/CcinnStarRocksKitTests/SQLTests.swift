@@ -154,9 +154,7 @@ struct CompletionTests {
 
     @Test func columnsOfAnAlias() {
         let result = complete("SELECT o.| FROM orders o")
-        let columns: [String] = ["order_id", "city", "total"]
-        let expected = columns.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-        #expect(result.items.map(\.label) == expected)
+        #expect(result.items.map(\.label) == ["order_id", "city", "total"], "in the table's order")
         #expect(result.items.allSatisfy { $0.kind == .column })
     }
 
@@ -255,9 +253,10 @@ struct CompletionTests {
 
     @Test func functionsAndFuzzyMatching() {
         let items = complete("SELECT dt| FROM orders").items
-        #expect(items.first?.label == "date_trunc")
-        #expect(items.first?.insertText == "date_trunc(")
-        #expect(complete("SELECT approx_c| FROM orders").items.first?.label == "approx_count_distinct")
+        #expect(items.first?.label == "DATE_TRUNC")
+        #expect(items.first?.insertText == "DATE_TRUNC()")
+        #expect(complete("SELECT approx_c| FROM orders").items.first?.label == "APPROX_COUNT_DISTINCT")
+        #expect(complete("select approx_c| from orders").items.first?.insertText == "approx_count_distinct()")
     }
 
     @Test func onlyTheCurrentStatementIsAnalysed() {

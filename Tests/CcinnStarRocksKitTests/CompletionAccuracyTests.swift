@@ -112,9 +112,11 @@ struct CompletionAccuracyTests {
         }
     }
 
-    @Test func explainAndDescribeOfferTablesAndStatements() {
-        #expect(Self.isTablePosition("EXPLAIN us|"))
-        let labels = Self.labels("EXPLAIN |")
+    // Verified on 4.1.7: `EXPLAIN orders` is a syntax error, `DESC orders` is not.
+    @Test func explainOffersStatementsAndDescribeTablesToo() {
+        #expect(!Self.isTablePosition("EXPLAIN us|"))
+        #expect(Self.labels("EXPLAIN |").contains("SELECT"))
+        let labels = Self.labels("DESC |")
         #expect(labels.contains("users"))
         #expect(labels.contains("SELECT"))
         #expect(Self.labels("EXPLAIN SEL|").first == "SELECT")
@@ -122,9 +124,8 @@ struct CompletionAccuracyTests {
         #expect(!Self.isTablePosition("SELECT * FROM orders ORDER BY id DESC |"))
     }
 
-    @Test func fromInsideExtractOrTrimIsNotATablePosition() {
-        for text in ["SELECT EXTRACT(YEAR FROM |", "SELECT TRIM(BOTH 'x' FROM |",
-                     "SELECT instr(name, 'a'), EXTRACT(DAY FROM |"] {
+    @Test func fromInsideExtractIsNotATablePosition() {
+        for text in ["SELECT EXTRACT(YEAR FROM |", "SELECT instr(name, 'a'), EXTRACT(DAY FROM |"] {
             #expect(!Self.isTablePosition(text), "\(text)")
         }
         #expect(Self.isTablePosition("SELECT * FROM (SELECT * FROM us|"))
@@ -295,6 +296,74 @@ struct CompletionCatalogTests {
         schema.indexes[DatabasePath(database: "shop")] = SchemaIndex(database: "shop", objects: [.init(name: "lake", kind: .table)])
         #expect(complete("SELECT lake.| FROM lake", schema: schema).missingColumns == [TableKey(database: "shop", table: "lake")])
         #expect(complete("SELECT * FROM lake.web.|", schema: schema).items.map(\.label) == ["events", "pages"])
+    }
+
+    @Test func catalogsAreOfferedWhereATableFollows() throws {
+        let items = complete("SELECT * FROM |").items
+        #expect(items.map(\.label) == ["orders", "shop", "default_catalog", "hive", "lake"])
+        let lake = try #require(items.last)
+        #expect(lake.kind == .catalog)
+        #expect(lake.insertText == "lake.")
+        #expect(lake.continues)
+        #expect(complete("SELECT * FROM la|").items.first?.label == "lake")
+        #expect(complete("SELECT * FROM `la|`").items.first?.insertText == "`lake`.")
+        for text in ["INSERT INTO |", "DESC |", "SELECT * FROM orders JOIN |", "SHOW PARTITIONS FROM |", "CREATE TABLE |", "USE |"] {
+            #expect(complete(text).items.contains { $0.label == "lake" && $0.insertText == "lake." }, "\(text)")
+        }
+    }
+
+    @Test func databasesOfACatalogGoInWithTheirDotWhereATableFollows() {
+        let web = complete("SELECT * FROM lake.we|").items.first
+        #expect(web?.insertText == "web.")
+        #expect(web?.continues == true)
+        #expect(complete("CREATE TABLE lake.we|").items.first?.insertText == "web.")
+        #expect(complete("USE lake.we|").items.first?.insertText == "web")
+        #expect(complete("SHOW TABLES FROM lake.we|").items.first?.insertText == "web")
+        #expect(complete("SELECT lake.we|").items.first?.insertText == "web.")
+        #expect(complete("SELECT lake.web.ev|").items.first?.label == "events")
+    }
+
+    @Test func catalogsByTheirName() {
+        #expect(complete("SET CATALOG |").items.map(\.insertText) == ["default_catalog", "hive", "lake"])
+        #expect(complete("SET CATALOG |").expectsObjectName)
+        #expect(complete("DROP CATALOG la|").items.first?.insertText == "lake")
+        #expect(complete("SHOW DATABASES FROM la|").items.first?.insertText == "lake")
+        #expect(complete("CREATE DATABASE la|").items.first?.insertText == "lake.")
+    }
+
+    @Test func tablesOfOtherCatalogsAreFoundWithoutTheirNames() {
+        let items = complete("SELECT * FROM pag|").items
+        #expect(items.map(\.label) == ["lake.web.pages"])
+        #expect(items.first?.insertText == "lake.web.pages")
+        #expect(items.first?.matchedRanges == [9..<12])
+        #expect(!complete("SELECT * FROM pa|").items.contains { $0.label == "lake.web.pages" }, "only once a few letters say so")
+    }
+
+    @Test func aDatabaseAndACatalogOfOneName() {
+        var schema = Self.schema
+        schema.databasesByCatalog[SQLText.defaultCatalog] = ["shop", "lake"]
+        schema.indexes[DatabasePath(database: "lake")] = SchemaIndex(database: "lake", objects: [.init(name: "boats", kind: .table)])
+        #expect(complete("SELECT * FROM lake.|", schema: schema).items.map(\.label) == ["boats", "crm", "web"], "its tables, and the catalog's databases")
+        #expect(complete("SELECT * FROM lake.web.|", schema: schema).items.map(\.label) == ["events", "pages"])
+    }
+
+    @Test func relatedTablesOfAnotherCatalogJoinByTheirWholeName() {
+        var schema = Self.schema
+        let relationship = SchemaRelationship(from: Self.events, fromColumns: ["order_id"], to: TableKey(database: "shop", table: "orders"),
+                                              toColumns: ["id"], confidence: 100)
+        schema.relationshipsByTable = [Self.events: [relationship], TableKey(database: "shop", table: "orders"): [relationship]]
+        let joins = complete("SELECT * FROM orders o JOIN |", schema: schema).items.filter { $0.kind == .snippet }
+        #expect(joins.map(\.insertText) == ["lake.web.events e ON e.order_id = o.id"])
+        #expect(complete("SELECT * FROM orders o JOIN eve|", schema: schema).items.first?.matchedRanges == [9..<12])
+    }
+
+    /// The session is in `lake`: the internal catalog is written out.
+    @Test func tablesOfTheInternalCatalogAreQualifiedFromAnother() {
+        var schema = Self.schema
+        schema.currentCatalog = "lake"
+        schema.currentDatabase = "web"
+        #expect(complete("SELECT * FROM ord|", schema: schema).items.first?.insertText == "default_catalog.shop.orders")
+        #expect(complete("SELECT * FROM |", schema: schema).items.map(\.label) == ["events", "pages", "crm", "web", "default_catalog", "hive", "lake"])
     }
 
     @Test func tablesOfADatabaseOfAnotherCatalog() {

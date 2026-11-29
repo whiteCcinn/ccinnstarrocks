@@ -1,17 +1,35 @@
 import Foundation
 import StarRocksKit
 
+/// One suggestion. Accepting it, the editor
+/// 1. replaces the result's `replacementRange` with `insertText`, which is final: names are quoted and qualified,
+///    keywords and functions have their letter case, nothing is added or removed by `kind`;
+/// 2. puts the caret at `caretOffset` in it (its end when `nil`);
+/// 3. with `trailingSpace`, makes sure a space follows: moves the caret past the space or tab that follows already, or
+///    else types one, at a line's end too;
+/// 4. with `continues`, asks the engine again at the caret as if its last character, the space or the dot, had just been
+///    typed: after `FROM ` and `shop.` the list for the next name shows at once, after `WHERE ` as its `autoOpen` says.
 public struct CompletionItem: Sendable, Hashable, Identifiable {
     /// In the order equal matches are listed.
     public enum Kind: Int, Sendable, Hashable {
         /// Several names at once: a join with its condition, every column of an INSERT.
         case snippet
         case column, alias, table, view, materializedView, externalTable, database, catalog, function, value, dataType, keyword
+
+        /// Names may stand in back-quotes; the others never do.
+        var isName: Bool {
+            switch self {
+            case .column, .alias, .table, .view, .materializedView, .externalTable, .database, .catalog: true
+            case .snippet, .function, .value, .dataType, .keyword: false
+            }
+        }
     }
 
     public let kind: Kind
-    /// What is listed and matched against the typed letters.
+    /// What is listed and matched against the typed letters. Keywords and functions show the letter case they go in with.
     public let label: String
+    /// The text to insert, final. A function's has its parentheses (`COUNT()`), unless `(` follows the replaced name; a
+    /// database or catalog where a table must follow has its dot (`shop.`).
     public let insertText: String
     /// Secondary text: column type and table, function signature, object kind.
     public let detail: String?
@@ -19,15 +37,19 @@ public struct CompletionItem: Sendable, Hashable, Identifiable {
     public let documentation: String?
     /// How well the item fits its position, whatever was typed: higher first among equal matches.
     public let relevance: Int
-    /// Where the caret goes in `insertText` (UTF-16), its end when `nil`: between a function's parentheses.
+    /// Where the caret goes in `insertText` (UTF-16, 0 … its length), its end when `nil`: between a function's parentheses.
     public let caretOffset: Int?
-    /// Accepting the item leads straight to the next name (`FROM `, `shop.`): the editor asks again.
+    /// Accepting the item leads straight to the next name (`FROM `, `shop.`): the editor asks again, after the trailing
+    /// space if there is one.
     public let continues: Bool
+    /// The word that comes next needs a space (`FROM`, `AND`): the editor adds it unless a space or tab follows. Never
+    /// with `caretOffset`.
+    public let trailingSpace: Bool
     /// The parts of `label` (UTF-16) that the typed letters matched, to highlight; set by ranking.
     public var matchedRanges: [Range<Int>] = []
 
     public init(kind: Kind, label: String, insertText: String, detail: String?, documentation: String? = nil, relevance: Int = 0,
-                caretOffset: Int? = nil, continues: Bool = false) {
+                caretOffset: Int? = nil, continues: Bool = false, trailingSpace: Bool = false) {
         self.kind = kind
         self.label = label
         self.insertText = insertText
@@ -36,6 +58,7 @@ public struct CompletionItem: Sendable, Hashable, Identifiable {
         self.relevance = relevance
         self.caretOffset = caretOffset
         self.continues = continues
+        self.trailingSpace = trailingSpace
     }
 
     public var id: String { "\(kind.rawValue)\u{1F}\(label)\u{1F}\(detail ?? "")" }
@@ -81,7 +104,8 @@ public struct CompletionResult: Sendable {
                 isQuoted: Bool = false) {
         self.init(replacementRange: replacementRange, prefix: prefix, items: items, missingColumns: missingColumns,
                   missingDatabases: missingDatabases, missingCatalogs: missingCatalogs, autoOpen: autoOpen, isQuoted: isQuoted,
-                  allowsNumericName: autoOpen == .immediately, pool: CompletionPool(items))
+                  allowsNumericName: autoOpen == .immediately,
+                  pool: CompletionPool(isQuoted ? items.map(CompletionRanking.backQuoted) : items))
     }
 
     init(replacementRange: Range<Int>, prefix: String, items: [CompletionItem], missingColumns: [TableKey],
