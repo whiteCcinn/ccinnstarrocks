@@ -38,6 +38,8 @@ struct SQLEditor: NSViewRepresentable {
     /// Diagnostics of `text` (UTF-16 ranges), underlined and shown at the end of their line.
     var diagnostics: [SQLDiagnostic] = []
     var completionProvider: CompletionProvider?
+    /// Told of every item inserted from a completion list.
+    var onCompletionAccepted: (@MainActor (CompletionItem) -> Void)?
     /// Edits made by the user, reported before `text` is updated (see `SQLTabModel.editorDidEdit`).
     var onEdit: (@MainActor ([SQLTextEdit]) -> Void)?
     var focusOnAppear = false
@@ -390,6 +392,8 @@ struct SQLEditor: NSViewRepresentable {
         var completionProvider: CompletionProvider? { parent.completionProvider }
         var acceptsCompletion: Bool { parent.isEditable }
 
+        func completionAccepted(_ item: CompletionItem) { parent.onCompletionAccepted?(item) }
+
         func completionStatementRange(at cursor: Int) -> Range<Int>? {
             guard let length = textView?.textStorage?.length else { return nil }
             let start = min(statements.last { $0.range.lowerBound <= cursor }?.range.lowerBound ?? 0, cursor)
@@ -413,6 +417,38 @@ struct SQLEditor: NSViewRepresentable {
 final class SQLTextView: NSTextView {
     weak var coordinator: SQLEditor.Coordinator?
     var inlineDiagnostics: [SQLDiagnostic] = []
+
+    /// Predictions are marked text: they would end a completion with every key.
+    override var inlinePredictionType: NSTextInputTraitType {
+        get { .no }
+        set {}
+    }
+
+    /// What the user's keys, or an input method's commit, are doing to the text.
+    enum Input {
+        case typing, deletion
+        /// Any other key command.
+        case command
+    }
+
+    /// The input being handled; `nil` for every other change of the text (undo, a paste, find and replace, a formatter).
+    private(set) var input: Input?
+    weak var inputObserver: (any SQLTextInputObserver)?
+
+    static func isDeletion(_ selector: Selector) -> Bool { NSStringFromSelector(selector).hasPrefix("delete") }
+
+    /// Runs `change`, the whole effect of one input, and reports its end. An input that is part of another reports nothing.
+    private func handle(_ input: Input, _ change: () -> Void) {
+        guard self.input == nil else { return change() }
+        self.input = input
+        change()
+        self.input = nil
+        inputObserver?.textInputDidEnd(input)
+    }
+
+    override func doCommand(by selector: Selector) {
+        handle(Self.isDeletion(selector) ? .deletion : .command) { super.doCommand(by: selector) }
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
@@ -465,14 +501,11 @@ final class SQLTextView: NSTextView {
         }
     }
 
-    /// While the editor inserts an opener with its closer, before it puts the caret between them.
-    private(set) var isInsertingPair = false
-
     private static let pairs: [String: String] = ["(": ")", "'": "'", "\"": "\"", "`": "`"]
     private static let closers: Set<String> = [")", "'", "\"", "`"]
 
     override func keyDown(with event: NSEvent) {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
         if flags == .control, event.keyCode == 49 { // ⌃Space
             coordinator?.forceCompletion()
             return
@@ -489,9 +522,29 @@ final class SQLTextView: NSTextView {
     /// Refused while an input method composes, or when the text is no longer `expected` (the range would be stale).
     func replace(_ range: NSRange, with replacement: String, expecting expected: String? = nil, actionName: String,
                  selecting selection: NSRange) -> Bool {
-        let length = (string as NSString).length
-        guard isEditable, !hasMarkedText(), range.location >= 0, NSMaxRange(range) <= length, let textStorage else { return false }
+        guard isEditable, !hasMarkedText(), let textStorage, Self.contains(range, length: textStorage.length) else { return false }
         if let expected, expected != string { return false }
+        guard replaceAsOneStep(range, with: replacement, actionName: actionName) else { return false }
+        select(selection)
+        return true
+    }
+
+    /// Does what accepting a completion does, as an undo step of its own; `false` when the editor does not accept edits.
+    func insertCompletion(_ edit: CompletionEdit) -> Bool {
+        guard isEditable, !hasMarkedText(), let textStorage, Self.contains(edit.range, length: textStorage.length) else { return false }
+        if edit.replacesText(in: textStorage.mutableString) {
+            guard replaceAsOneStep(edit.range, with: edit.replacement, actionName: "Completion") else { return false }
+        }
+        select(NSRange(location: edit.caret, length: 0))
+        return true
+    }
+
+    /// Not NSMaxRange: `location + length` overflows (and traps) for NSNotFound.
+    private static func contains(_ range: NSRange, length: Int) -> Bool {
+        range.location >= 0 && range.length >= 0 && range.location <= length && range.length <= length - range.location
+    }
+
+    private func replaceAsOneStep(_ range: NSRange, with replacement: String, actionName: String) -> Bool {
         breakUndoCoalescing()
         undoManager?.beginUndoGrouping()
         defer {
@@ -499,14 +552,19 @@ final class SQLTextView: NSTextView {
             breakUndoCoalescing()
         }
         guard shouldChangeText(in: range, replacementString: replacement) else { return false }
-        textStorage.replaceCharacters(in: range, with: NSAttributedString(string: replacement, attributes: typingAttributes))
+        textStorage?.replaceCharacters(in: range, with: NSAttributedString(string: replacement, attributes: typingAttributes))
         didChangeText()
         undoManager?.setActionName(actionName)
-        let updated = (string as NSString).length
-        let clamped = NSRange(location: min(selection.location, updated), length: min(selection.length, max(0, updated - min(selection.location, updated))))
+        return true
+    }
+
+    /// Selects `range`, as far as the text has it, and scrolls there.
+    private func select(_ range: NSRange) {
+        let length = (string as NSString).length
+        let location = max(0, min(range.location, length))
+        let clamped = NSRange(location: location, length: max(0, min(range.length, length - location)))
         setSelectedRange(clamped)
         scrollRangeToVisible(clamped)
-        return true
     }
 
     override func complete(_ sender: Any?) {
@@ -518,8 +576,23 @@ final class SQLTextView: NSTextView {
         return super.resignFirstResponder()
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        coordinator?.hideCompletions()
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidHide() {
+        coordinator?.hideCompletions()
+        super.viewDidHide()
+    }
+
     override func insertText(_ insertString: Any, replacementRange: NSRange) {
-        guard isEditable, let typed = insertString as? String, typed.count == 1 else {
+        handle(.typing) { insert(insertString, replacementRange: replacementRange) }
+    }
+
+    private func insert(_ insertString: Any, replacementRange: NSRange) {
+        // What an input method commits replaces its marked text as it is.
+        guard isEditable, !hasMarkedText(), let typed = insertString as? String, typed.count == 1 else {
             super.insertText(insertString, replacementRange: replacementRange)
             return
         }
@@ -531,9 +604,7 @@ final class SQLTextView: NSTextView {
             return
         }
         if let closer = Self.pairs[typed], selection.length == 0, shouldPair(typed, next: next, text: text, at: selection.location) {
-            isInsertingPair = true
             super.insertText(typed + closer, replacementRange: replacementRange)
-            isInsertingPair = false
             setSelectedRange(NSRange(location: selection.location + 1, length: 0))
             coordinator?.didInsertPair(typed)
             return
@@ -553,6 +624,10 @@ final class SQLTextView: NSTextView {
     }
 
     override func deleteBackward(_ sender: Any?) {
+        handle(.deletion) { deletePairOrCharacter(sender) }
+    }
+
+    private func deletePairOrCharacter(_ sender: Any?) {
         let selection = selectedRange()
         let text = string as NSString
         if selection.length == 0, selection.location > 0, selection.location < text.length {
