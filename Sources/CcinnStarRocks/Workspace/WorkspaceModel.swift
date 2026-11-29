@@ -203,7 +203,7 @@ final class WorkspaceModel {
             defer { if objectLoadGenerations[database] == generation { objectLoads[database] = nil } }
             do {
                 let objects = try await client.objects(catalog: catalog, database: database)
-                let list = await Self.objectList(objects, of: ServerDatabase(catalog: catalog, name: database))
+                let list = await completionSchema.prepareList(of: ServerDatabase(catalog: catalog, name: database), objects: objects)
                 guard catalog == selectedCatalog, objectLoadGenerations[database] == generation else { return }
                 databaseStates[database] = .loaded(objects)
                 completionSchema.objectsDidLoad(list)
@@ -240,11 +240,6 @@ final class WorkspaceModel {
 
     // MARK: Completion
 
-    /// Prepared off the main actor: a database can have tens of thousands of objects.
-    private static func objectList(_ objects: [DatabaseObject], of database: ServerDatabase) async -> CompletionObjectList {
-        await Task.detached(priority: .userInitiated) { CompletionObjectList(database: database, objects: objects) }.value
-    }
-
     /// Loads a catalog's databases for completion.
     private func loadDatabaseList(_ catalog: String) async {
         do {
@@ -273,7 +268,7 @@ final class WorkspaceModel {
         let task = Task {
             do {
                 let objects = try await client.objects(catalog: database.catalog, database: database.name)
-                completionSchema.objectsDidLoad(await Self.objectList(objects, of: database))
+                completionSchema.objectsDidLoad(await completionSchema.prepareList(of: database, objects: objects))
             } catch {
                 completionSchema.objectsDidFail(database)
             }
