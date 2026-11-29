@@ -32,6 +32,18 @@ struct SQLEditorTests {
         #expect(harness.textView.string == reformatted)
     }
 
+    // Letters that are the same to Swift's `==`, at other offsets: the range is for another text.
+    @Test func formattingIsRefusedForATextThatOnlyLooksTheSame() {
+        let harness = EditorHarness("select 'e\u{301}' from t")
+        let controller = SQLEditorController()
+        controller.textView = harness.textView
+        let computedFrom = "select '\u{E9}' from t"
+        #expect(computedFrom == harness.textView.string)
+        #expect(!controller.replace(NSRange(location: 11, length: 4), with: "FROM", expecting: computedFrom, actionName: "Format SQL",
+                                    selecting: NSRange(location: 0, length: 0)))
+        #expect(harness.textView.string.utf16.elementsEqual("select 'e\u{301}' from t".utf16))
+    }
+
     @Test func formattingIsOneUndoableEditThatEditTrackingSees() throws {
         let original = "select a, b from t"
         let harness = EditorHarness(original)

@@ -467,10 +467,11 @@ final class SQLTextView: NSTextView {
     /// Replaces `range` with `replacement` as a single undo step (⌘Z restores the original), then selects
     /// `selection`. Goes through `shouldChangeText` / `didChangeText` like typing, so edit tracking sees it.
     /// Refused while an input method composes, or when the text is no longer `expected` (the range would be stale).
+    /// Compared by UTF-16 unit: Swift's `==` also equates texts whose offsets differ (`é` and `e` + U+0301).
     func replace(_ range: NSRange, with replacement: String, expecting expected: String? = nil, actionName: String,
                  selecting selection: NSRange) -> Bool {
         guard isEditable, !hasMarkedText(), let textStorage, Self.contains(range, length: textStorage.length) else { return false }
-        if let expected, expected != string { return false }
+        if let expected, !textStorage.mutableString.isEqual(to: expected) { return false }
         return replaceAsOneStep(range, with: replacement, actionName: actionName, selecting: selection)
     }
 
